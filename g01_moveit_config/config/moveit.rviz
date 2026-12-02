@@ -9,12 +9,13 @@ Panels:
         - /MotionPlanning1/Scene Robot1
         - /MotionPlanning1/Planning Request1
         - /RobotModel1
+        - /RobotModel1/Links1
         - /TF1
         - /TF1/Frames1
         - /MarkerArray1
         - /MarkerArray1/Topic1
       Splitter Ratio: 0.5
-    Tree Height: 257
+    Tree Height: 503
   - Class: rviz_common/Help
     Name: Help
   - Class: rviz_common/Views
@@ -164,6 +165,11 @@ Visualization Manager:
             Show Axes: false
             Show Trail: false
             Value: true
+          l_JZ:
+            Alpha: 1
+            Show Axes: false
+            Show Trail: false
+            Value: true
           l_base_link:
             Alpha: 1
             Show Axes: false
@@ -174,6 +180,11 @@ Visualization Manager:
             Show Axes: false
             Show Trail: false
           moveit_base_link:
+            Alpha: 1
+            Show Axes: false
+            Show Trail: false
+            Value: true
+          r_JZ:
             Alpha: 1
             Show Axes: false
             Show Trail: false
@@ -327,6 +338,11 @@ Visualization Manager:
             Show Axes: false
             Show Trail: false
             Value: true
+          l_JZ:
+            Alpha: 1
+            Show Axes: false
+            Show Trail: false
+            Value: true
           l_base_link:
             Alpha: 1
             Show Axes: false
@@ -337,6 +353,11 @@ Visualization Manager:
             Show Axes: false
             Show Trail: false
           moveit_base_link:
+            Alpha: 1
+            Show Axes: false
+            Show Trail: false
+            Value: true
+          r_JZ:
             Alpha: 1
             Show Axes: false
             Show Trail: false
@@ -361,7 +382,7 @@ Visualization Manager:
       Velocity_Scaling_Factor: 0.1
     - Alpha: 1
       Class: rviz_default_plugins/RobotModel
-      Collision Enabled: true
+      Collision Enabled: false
       Description File: ""
       Description Source: Topic
       Description Topic:
@@ -467,6 +488,11 @@ Visualization Manager:
           Show Axes: false
           Show Trail: false
           Value: true
+        l_JZ:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+          Value: true
         l_base_link:
           Alpha: 1
           Show Axes: false
@@ -477,6 +503,11 @@ Visualization Manager:
           Show Axes: false
           Show Trail: false
         moveit_base_link:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+          Value: true
+        r_JZ:
           Alpha: 1
           Show Axes: false
           Show Trail: false
@@ -503,24 +534,106 @@ Visualization Manager:
       Value: true
       Visual Enabled: true
     - Class: rviz_default_plugins/TF
-      Enabled: false
+      Enabled: true
       Frame Timeout: 15
       Frames:
         All Enabled: false
+        L1:
+          Value: false
+        L2:
+          Value: false
+        L3:
+          Value: false
+        L4:
+          Value: false
+        L5:
+          Value: false
+        L6:
+          Value: false
+        R1:
+          Value: false
+        R2:
+          Value: false
+        R3:
+          Value: false
+        R4:
+          Value: false
+        R5:
+          Value: false
+        R6:
+          Value: false
+        SJ:
+          Value: false
+        YB:
+          Value: false
+        base_footprint:
+          Value: false
+        base_sj:
+          Value: false
+        base_x_link:
+          Value: false
+        head:
+          Value: false
+        l_JZ:
+          Value: false
+        l_base_link:
+          Value: false
+        l_tool:
+          Value: false
+        moveit_base_link:
+          Value: false
+        r_JZ:
+          Value: false
+        r_base_link:
+          Value: false
+        r_tool:
+          Value: false
+        world:
+          Value: false
       Marker Scale: 1
       Name: TF
       Show Arrows: true
       Show Axes: true
       Show Names: false
       Tree:
-        {}
+        world:
+          base_footprint:
+            base_x_link:
+              moveit_base_link:
+                base_sj:
+                  SJ:
+                    YB:
+                      head:
+                        {}
+                      l_base_link:
+                        L1:
+                          L2:
+                            L3:
+                              L4:
+                                L5:
+                                  L6:
+                                    l_JZ:
+                                      {}
+                                    l_tool:
+                                      {}
+                      r_base_link:
+                        R1:
+                          R2:
+                            R3:
+                              R4:
+                                R5:
+                                  R6:
+                                    r_JZ:
+                                      {}
+                                    r_tool:
+                                      {}
       Update Interval: 0
-      Value: false
+      Value: true
     - Class: rviz_default_plugins/Marker
       Enabled: true
       Name: Pose Cylinder Marker
       Namespaces:
-        g01_pose_cylinder: true
+        {}
       Topic:
         Depth: 2048
         Durability Policy: Transient Local
@@ -559,30 +672,30 @@ Visualization Manager:
   Views:
     Current:
       Class: rviz_default_plugins/Orbit
-      Distance: 4.905127048492432
+      Distance: 2.2473158836364746
       Enable Stereo Rendering:
         Stereo Eye Separation: 0.05999999865889549
         Stereo Focal Distance: 1
         Swap Stereo Eyes: false
         Value: false
       Focal Point:
-        X: 0.5995704531669617
-        Y: 0.08567605912685394
-        Z: 0.8994719386100769
+        X: 0.3299068510532379
+        Y: -0.856070339679718
+        Z: 1.3914064168930054
       Focal Shape Fixed Size: false
       Focal Shape Size: 0.05000000074505806
       Invert Z Axis: false
       Name: Current View
       Near Clip Distance: 0.009999999776482582
-      Pitch: 0.34979408979415894
+      Pitch: 0.49479377269744873
       Target Frame: world
       Value: Orbit (rviz_default_plugins)
-      Yaw: 0.0004458427429199219
+      Yaw: 0.3754273056983948
     Saved: ~
 Window Geometry:
   Displays:
     collapsed: false
-  Height: 814
+  Height: 1376
   Help:
     collapsed: false
   Hide Left Dock: false
@@ -591,9 +704,9 @@ Window Geometry:
     collapsed: false
   MotionPlanning - Trajectory Slider:
     collapsed: false
-  QMainWindow State: 000000ff00000000fd000000010000000000000221000002d8fc0200000005fb00000044004d006f00740069006f006e0050006c0061006e006e0069006e00670020002d0020005400720061006a006500630074006f0072007900200053006c00690064006500720000000000ffffffff0000003f00fffffffb000000100044006900730070006c006100790073010000003b0000013c000000c700fffffffb0000001c004d006f00740069006f006e0050006c0061006e006e0069006e0067010000017d000001960000016900fffffffb0000000800480065006c0070000000029a0000006e0000006e00fffffffb0000000a00560069006500770073000000043c00000109000000a000ffffff000002cc000002d800000004000000040000000800000008fc0000000100000002000000010000000a0054006f006f006c00730100000000ffffffff0000000000000000
+  QMainWindow State: 000000ff00000000fd0000000100000000000002210000050afc0200000005fb00000044004d006f00740069006f006e0050006c0061006e006e0069006e00670020002d0020005400720061006a006500630074006f0072007900200053006c00690064006500720000000000ffffffff0000003f00fffffffb000000100044006900730070006c006100790073010000003b00000232000000c700fffffffb0000001c004d006f00740069006f006e0050006c0061006e006e0069006e00670100000273000002d20000016900fffffffb0000000800480065006c0070000000029a0000006e0000006e00fffffffb0000000a00560069006500770073000000043c00000109000000a000ffffff000007910000050a00000004000000040000000800000008fc0000000100000002000000010000000a0054006f006f006c00730100000000ffffffff0000000000000000
   Views:
     collapsed: false
-  Width: 1267
-  X: 104
-  Y: 60
+  Width: 2488
+  X: 72
+  Y: 27

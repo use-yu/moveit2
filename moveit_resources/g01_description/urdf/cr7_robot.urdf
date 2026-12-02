@@ -427,6 +427,44 @@
       effort="0"
       velocity="0" />
   </joint>
+
+  <link
+    name="${prefix}JZ">
+    <inertial>
+      <origin
+        xyz="1.87855399277903E-06 2.0824802697772E-05 0.0781579759085231"
+        rpy="0 0 0" />
+      <mass
+        value="0.137002750300161" />
+      <inertia
+        ixx="5.36607024472182E-05"
+        ixy="1.50684480003265E-12"
+        ixz="-1.33834034397335E-09"
+        iyy="4.18573710222607E-05"
+        iyz="1.61111265288245E-08"
+        izz="6.46178329694575E-05" />
+    </inertial>
+    <visual>
+      <origin
+        xyz="0 0 0"
+        rpy="0 0 0" />
+      <geometry>
+        <mesh
+          filename="package://moveit_resources_g01_description/meshes/cr7/JZ.STL" />
+      </geometry>
+      <material
+        name="">
+        <color
+          rgba="0.792156862745098 0.819607843137255 0.933333333333333 1" />
+      </material>
+    </visual>
+  </link>
+  <joint name="${prefix}jz_to_${link_prefix}6" type="fixed">
+    <parent link="${link_prefix}6" />
+    <child link="${prefix}JZ" />
+    <origin xyz="0 0 0.0" rpy="0 0 0.0" />
+  </joint>
+
   <link name="${prefix}tool" />
   <joint name="${prefix}tool_to_${link_prefix}6" type="fixed">
     <parent link="${link_prefix}6" />
