@@ -6,13 +6,14 @@
 G01 MoveIt 演示脚本
 
 功能按 1~15 拆分，键盘可输入单步 ``1`` 或区间 ``1-3``：
-1. 腰部转到 +20° 后发送 p,13 识别圆柱，打印位姿并添加圆柱障碍物。
+1. 腰部转到 +20° 后识别圆柱，识别不到时使用备用相机位姿，再添加圆柱障碍物。
 2. 直接添加前方长方体和左右两侧墙体。
-3. 向 /agv_auto_control_speed 以 20 Hz 发布 linear.x=0.1 m/s，
+3. 键盘输入时抓取一个已识别圆柱，沿缓存轨迹抬回预抓位，再保持吸附返回抓取起点。
+   上位机流程向 /agv_auto_control_speed 以 20 Hz 发布 linear.x=0.1 m/s，
    持续 max(0, (识别点基座系 x - 0.5) / 0.1) 秒后停车。
    停车后再记录 /agv_position，将识别位置下的深框位姿转换到
    抓取位置的 moveit_base_link 后再添加碰撞模型。
-4. 持续上料，直到 SW1~SW4 没有空位：
+4. 键盘输入时让双臂同时吸附；上位机流程持续上料，直到 SW1~SW4 没有空位：
     批次开始前直接读取左右力话题的新帧，确认力传感器可用
     机器人先到初始位
     → 读取视觉点
@@ -40,7 +41,7 @@ G01 MoveIt 演示脚本
     到原fang放点基坐标系Z+2mm结束。
     完成后工具下电，从实测位置重新规划直线退回yubei，再执行原Q1/识别位复位。
     导纳失败保持工具上电并停止；--noforces时恢复原fang直线下降及反向回放退回。
-5. 向 /agv_auto_control_speed 以 20 Hz 发布 linear.x=-0.1 m/s，
+5. 键盘输入时让双臂同时松开；上位机流程向 /agv_auto_control_speed 以 20 Hz 发布 linear.x=-0.1 m/s，
    使用步骤 2 保存的同一时长后停车。
 6. 仅腰部和升降运动到物料台识别预备构型，识别并添加碰撞模型；未收到有效视觉数据时
    最多重复发送识别命令 5 次。
@@ -612,13 +613,14 @@ BOX_OBSTACLE_COLOR = ColorRGBA(r=0.55, g=0.55, b=0.55, a=1.0)
 # 键盘步骤 2 的固定场景，坐标以 moveit_base_link 为准，底面在 Z=0。
 # 底盘碰撞网格旋转后前缘约 X=0.388 m，箱体近面留 0.10 m。
 FRONT_OBSTACLE_NEAR_X = 0.388 + 0.10
-FRONT_OBSTACLE_SIZE = (0.8, 0.8, 0.62)
+FRONT_OBSTACLE_SIZE = (0.8, 0.8, 0.5)
 # 墙体从底盘后缘延伸到箱体远面，内侧距底盘左右外缘各 0.50 m。
 SIDE_WALL_REAR_X = -0.392
 SIDE_WALL_INNER_Y = 0.2965 + 0.50
 SIDE_WALL_THICKNESS = 0.02
 SIDE_WALL_HEIGHT = 0.85
 FRONT_OBSTACLE_IDS = ("front_box", "front_left_wall", "front_right_wall")
+FRONT_OBSTACLE_COLOR = ColorRGBA(r=0.55, g=0.55, b=0.55, a=0.5)
 
 # 新增的深框局部 -Y（右侧）墙状障碍物：靠近深框的一面与深框最外沿
 # 净距 0.60 m，底面与深框底面齐平。FRAME_Y_OUTER_THICKNESS 计入最外沿。
@@ -742,11 +744,11 @@ UPPER_COMMAND_STEPS = {
     RETURN_INIT_POSE_TOPIC: (),
 }
 STEP_DESCRIPTIONS = {
-    1: "腰部转到 +20° 后发送 p,13，打印抓取位姿并添加圆柱障碍物",
+    1: "腰部转到 +20° 后识别圆柱，打印抓取位姿并添加圆柱障碍物",
     2: "直接添加前方长方体和左右两侧墙体",
-    3: "AGV 以 0.1 m/s 前进 (识别点 x-0.5)/0.1 秒（20 Hz），转换并添加深框碰撞模型",
-    4: "抓满四个放置位",
-    5: "AGV 以 -0.1 m/s 后退，时长与步骤 3 相同（20 Hz）",
+    3: "抓取已识别圆柱，沿缓存轨迹抬起并返回抓取起点",
+    4: "双臂同时吸附",
+    5: "双臂同时松开",
     6: "仅腰部和升降到物料台预备构型、识别并添加碰撞模型",
     7: "按 SW 优先级循环放置",
     8: "导航回起点",
@@ -1102,6 +1104,7 @@ PLACE_JOINTS = {
 
 # 抓取流程默认参数力传感器抓取失败判断参数
 PRE_GRASP_OFFSET = -0.1  # 预备抓取点沿末端坐标系 z 轴外移的距离 [m]
+CYLINDER_PRE_GRASP_OFFSET = -0.15  # 键盘步骤 3，沿末端局部 Z 从圆柱接触点退开 [m]
 GRASP_REVERSE_APPROACH_MAX_START_ERROR = 0.02  # 反放 approach 前允许的末端位置误差 [m]
 GRASP_FORCE_Z_INCREASE_THRESHOLD = 20.0  # q_pre 吸附后相对吸附前 Fz 增量阈值 [N]
 # 步骤 4 内不可抓点按 SJ 坐标系 xyz 去重；容差用于吸收多次视觉的小幅抖动。
@@ -1180,6 +1183,10 @@ VISION_IP = "192.168.1.110"
 VISION_PORT = 50000
 VISION_TRIGGER_COMMAND = "p,1"
 CYLINDER_GRASP_TRIGGER_COMMAND = "p,11"
+# 键盘步骤 1 的备用相机位姿：xyz [m]，四元数 [w, x, y, z]。
+CYLINDER_FALLBACK_CAMERA_POSE = (
+    0.061966,0.190376,0.674377,-0.022716,0.015938,0.999448,-0.018272,
+)
 VISION_CONNECT_TIMEOUT = 3.0
 VISION_RECV_TIMEOUT = 30.0
 # 视觉返回的首个数字不使用；后续每 8 个数字是一个物体。
@@ -1684,6 +1691,7 @@ def read_vision_object_pose(
     trigger_command: str = VISION_TRIGGER_COMMAND,
     sort_by_sj_z: bool = True,
     use_frame_midpoint: bool = False,
+    fallback_camera_pose_m: Sequence[float] | None = None,
 ):
     """视觉识别封装：返回所有点的模式码和 xyz_rpy。
 
@@ -1713,17 +1721,25 @@ def read_vision_object_pose(
         )
     else:
         vision_sock = connect_vision(log, node.publish_error)
-        if vision_sock is None:
-            return None
 
     try:
         if not sim_mode:
-            vision_results = read_vision_pose(
-                vision_sock,
-                log,
-                trigger_command=trigger_command,
-                report_error=node.publish_error,
+            vision_results = (
+                read_vision_pose(
+                    vision_sock,
+                    log,
+                    trigger_command=trigger_command,
+                    report_error=node.publish_error,
+                )
+                if vision_sock is not None else None
             )
+            if not vision_results and fallback_camera_pose_m is not None:
+                x, y, z, *quaternion = fallback_camera_pose_m
+                vision_results = [(1, [x * 1000.0, y * 1000.0, z * 1000.0, *quaternion])]
+                log.warning(
+                    f"[grasp-vision] 相机未返回有效识别点，使用备用相机位姿 "
+                    f"xyz(m)+quat(wxyz): {list(fallback_camera_pose_m)}"
+                )
             if vision_results is None:
                 return None
 
@@ -2120,6 +2136,7 @@ def validate_reachable_grasp(
     cutoff_joint_names: Sequence[str] | None = None,
     ungraspable_points: list[tuple[float, float, float]] | None = None,
     planning_start_joints: Mapping[str, float] | None = None,
+    cylinder_surface_grasp: bool = False,
 ):
     """过滤失败点，再验证 IK、Cartesian approach 和 OMPL。
 
@@ -2131,6 +2148,13 @@ def validate_reachable_grasp(
     if not all_xyz_rpy:
         log.error("[reach] 没有可验证的视觉点")
         return None
+
+    cylinders_ignored_for_ik = None
+    if cylinder_surface_grasp:
+        cylinders_ignored_for_ik = [
+            cylinder_geometry_pose(xyz_rpy_to_pose(point["right_body"]))
+            for point in all_xyz_rpy
+        ]
 
     filtered_count = 0
     tested_count = 0
@@ -2178,6 +2202,11 @@ def validate_reachable_grasp(
         pick_collision_pose = cylinder_geometry_pose(xyz_rpy_to_pose(collision_pose_values))
         pick_scene_grasp_object_poses = [pick_collision_pose]
         attempts = _reachability_attempts_for_point(xyz_rpy)
+        if cylinder_surface_grasp:
+            attempts = [
+                attempt for attempt in attempts
+                if not attempt["group"].endswith("_waist")
+            ]
         order_text = " → ".join(item["group"] for item in attempts)
         log.info(
             f"[reach] 点 {point_index + 1}/{len(all_xyz_rpy)}: "
@@ -2198,16 +2227,20 @@ def validate_reachable_grasp(
 
             pick_joint_names = joint_names_for_group(pick_group)
             pick_target_pose = xyz_rpy_to_pose(xyz_rpy[xyz_key])
-            pre_pose = pose_offset_local_z(pick_target_pose, PRE_GRASP_OFFSET)
+            if cylinder_surface_grasp:
+                pick_target_pose = pose_offset_local_z(pick_target_pose, -CYLINDER_RADIUS)
+            pre_offset = CYLINDER_PRE_GRASP_OFFSET if cylinder_surface_grasp else PRE_GRASP_OFFSET
+            pre_pose = pose_offset_local_z(pick_target_pose, pre_offset)
             log.info(
                 f"[reach] 验证点 {point_index + 1}: group={pick_group}, "
                 f"link={pick_link}, frame={pick_frame}, xyz_key={xyz_key}"
             )
-            log.info(
-                f"[reach-collision] 点 {point_index + 1} / {pick_group}: "
-                "目标 IK/Cartesian 不加临时圆柱；"
-                "OMPL 到 q_pre 只加当前候选圆柱（1 个）+隔离面"
+            collision_policy = (
+                "目标 IK 忽略识别圆柱；直线接近关闭碰撞检查；OMPL 到 q_pre 检查完整场景"
+                if cylinder_surface_grasp else
+                "目标 IK/Cartesian 不加临时圆柱；OMPL 到 q_pre 检查规划场景"
             )
+            log.info(f"[reach-collision] 点 {point_index + 1} / {pick_group}: {collision_policy}")
             picked = node._select_feasible_grasp_pair(
                 pick_group,
                 pick_link,
@@ -2219,6 +2252,8 @@ def validate_reachable_grasp(
                 cutoff_joint_names=cutoff_joint_names,
                 scene_grasp_object_poses=pick_scene_grasp_object_poses,
                 planning_start_joints=planning_start_joints,
+                cylinders_ignored_for_ik=cylinders_ignored_for_ik,
+                approach_collision_check=not cylinder_surface_grasp,
             )
             if picked is None:
                 log.warning(f"[reach] 点 {point_index + 1} / {pick_group}: 不可达")
@@ -5399,52 +5434,73 @@ class G01Demo(Node):
         return xyz_rpy_to_pose(matrix_to_xyz_rpy(transformed))
 
     def set_tool_do(self, side: str, status: int, timeout: float = 10.0) -> bool:
-        """调用末端DO立即输出服务：DO1=1吸附，DO1=0松开，要求res=0。"""
+        """设置单臂 DO1：1 吸附，0 松开。"""
+        return self._set_tool_do_outputs((side,), status, timeout)
+
+    def set_dual_tool_do(self, status: int, timeout: float = 10.0) -> bool:
+        """发出左右臂的 DO1 请求后，再等待两臂响应。"""
+        return self._set_tool_do_outputs(("left", "right"), status, timeout)
+
+    def _set_tool_do_outputs(self, sides: Sequence[str], status: int, timeout: float) -> bool:
         log = self.get_logger()
-        if side not in ("left", "right") or status not in (0, 1):
-            log.error(f"末端DO参数非法：side={side}, status={status}")
+        if status not in (0, 1) or any(side not in ("left", "right") for side in sides):
+            log.error(f"末端DO参数非法：sides={sides}, status={status}")
             return False
-        if side in self._tool_load_state:
-            self._tool_load_state[side] = None
+
+        load_state = None if status else False
         if self.sim_mode:
-            log.info(f"[sim] 跳过 {side} ToolDOInstant(1,{status})")
-            self._tool_load_state[side] = None if status else False
+            for side in sides:
+                log.info(f"[sim] 跳过 {side} ToolDOInstant(1,{status})")
+                self._tool_load_state[side] = load_state
             return True
 
-        if side == "left":
-            cli = self._left_tool_cli
-            service_name = LEFT_TOOL_COMMAND_SERVICE
-        elif side == "right":
-            cli = self._right_tool_cli
-            service_name = RIGHT_TOOL_COMMAND_SERVICE
-        else:
-            log.error(f"未知末端DO side={side}")
-            return False
-
+        services = {
+            "left": (self._left_tool_cli, LEFT_TOOL_COMMAND_SERVICE),
+            "right": (self._right_tool_cli, RIGHT_TOOL_COMMAND_SERVICE),
+        }
         error_code = 6 if status else 7
-        try:
-            if not cli.wait_for_service(timeout_sec=timeout):
-                self.publish_error(error_code, f"{side}: {service_name} 不可用")
+        for side in sides:
+            cli, service_name = services[side]
+            try:
+                if not cli.wait_for_service(timeout_sec=timeout):
+                    self.publish_error(error_code, f"{side}: {service_name} 不可用")
+                    return False
+            except Exception as exc:
+                self.publish_error(error_code, f"{side}: {service_name}: {exc}")
                 return False
 
+        pending = []
+        deadline = time.monotonic() + timeout
+        for side in sides:
+            cli, service_name = services[side]
             req = ToolDOInstant.Request()
             req.index = 1
             req.status = int(status)
-            fut = cli.call_async(req)
-            if not self._spin_until(fut, timeout):
-                self.publish_error(error_code, f"{side}: {service_name} 超时")
-                return False
+            self._tool_load_state[side] = None
+            try:
+                pending.append((side, service_name, cli.call_async(req)))
+            except Exception as exc:
+                self.publish_error(error_code, f"{side}: {service_name}: {exc}")
 
-            res = fut.result().res
-            if res != 0:
-                self.publish_error(error_code, f"{side}: {service_name}, res={res}")
-                return False
-        except Exception as exc:
-            self.publish_error(error_code, f"{side}: {service_name}: {exc}")
-            return False
-        self._tool_load_state[side] = None if status else False
-        log.info(f"{service_name} ToolDOInstant(1,{status}) 成功")
-        return True
+        success = len(pending) == len(sides)
+        for side, service_name, future in pending:
+            try:
+                if not self._spin_until(future, max(0.0, deadline - time.monotonic())):
+                    self.publish_error(error_code, f"{side}: {service_name} 超时")
+                    success = False
+                    continue
+                res = future.result().res
+                if res != 0:
+                    self.publish_error(error_code, f"{side}: {service_name}, res={res}")
+                    success = False
+                    continue
+            except Exception as exc:
+                self.publish_error(error_code, f"{side}: {service_name}: {exc}")
+                success = False
+                continue
+            self._tool_load_state[side] = load_state
+            log.info(f"{service_name} ToolDOInstant(1,{status}) 成功")
+        return success
 
     def clear_arm_alarm(self, side: str, timeout: float = 60.0) -> bool:
         """请求 servoj_30ms 使用其现有 Dashboard 连接清错并恢复使能。"""
@@ -5810,6 +5866,9 @@ class G01Demo(Node):
                 make_pose(wall_x, -wall_y, SIDE_WALL_HEIGHT, 0.0, 0.0, 0.0),
                 object_id=right_id, size=wall_size,
             ),
+        ], [
+            ObjectColor(id=object_id, color=FRONT_OBSTACLE_COLOR)
+            for object_id in FRONT_OBSTACLE_IDS
         ])
 
     def remove_front_obstacles(self) -> bool:
@@ -8069,6 +8128,8 @@ class G01Demo(Node):
         cutoff_joint_names: Sequence[str] | None = None,
         scene_grasp_object_poses: Sequence[Pose] | None = None,
         planning_start_joints: Mapping[str, float] | None = None,
+        cylinders_ignored_for_ik: Sequence[Pose] | None = None,
+        approach_collision_check: bool = True,
     ):
         """从 target_pose 的多个 IK 解里挑可用的一组。
 
@@ -8090,23 +8151,31 @@ class G01Demo(Node):
         )
         if planning_start_joints is None:
             return None
-        if target_seeds is None:
-            candidates = self._solve_ik_multi(
-                group,
-                link,
-                target_pose,
-                joint_names,
-                n_candidates,
-                avoid_collisions=True,
-                plan_frame=plan_frame,
-                planning_start_joints=planning_start_joints,
-            )
-        else:
-            candidates = self._solve_ik_from_seeds(
-                group, link, target_pose, joint_names,
-                [{**planning_start_joints, **seed} for seed in target_seeds],
-                plan_frame=plan_frame,
-            )
+        try:
+            if cylinders_ignored_for_ik and not self.remove_grasp_objects_collision_only():
+                raise RuntimeError("目标 IK 前无法临时移除识别圆柱")
+            if target_seeds is None:
+                candidates = self._solve_ik_multi(
+                    group,
+                    link,
+                    target_pose,
+                    joint_names,
+                    n_candidates,
+                    avoid_collisions=True,
+                    plan_frame=plan_frame,
+                    planning_start_joints=planning_start_joints,
+                )
+            else:
+                candidates = self._solve_ik_from_seeds(
+                    group, link, target_pose, joint_names,
+                    [{**planning_start_joints, **seed} for seed in target_seeds],
+                    plan_frame=plan_frame,
+                )
+        finally:
+            if cylinders_ignored_for_ik and not self.add_grasp_objects_collision_only(
+                cylinders_ignored_for_ik, verbose=False,
+            ):
+                raise RuntimeError("目标 IK 后无法恢复识别圆柱，停止抓取规划")
         if not candidates:
             log.error("[grasp-select] target_pose 在该 group 上没有任何 IK 解")
             return None
@@ -8129,6 +8198,7 @@ class G01Demo(Node):
                 start_joints={**planning_start_joints, **q_target},
                 joint_names=joint_names,
                 plan_frame=plan_frame,
+                avoid_collisions=approach_collision_check,
                 verbose=False,
             )
             if retreat_traj is None:
@@ -10352,6 +10422,7 @@ def _run_main(
     unload_scene_added = False
     unload_place_poses: dict[int, Pose] | None = None
     recognized_cylinders_added = False
+    keyboard_grasp_points: list[dict] = []
     front_obstacles_added = False
     # 两组 SW 各自轮换两个目标对；成功放置后才推进对应游标。
     unload_cycle_indices = [0] * len(UNLOAD_PAIR_CYCLES)
@@ -13315,6 +13386,110 @@ def _run_main(
         unload_place_poses = None
         return True
 
+    def confirm_keyboard_motion(stage: str) -> bool:
+        if node.upper_control_mode:
+            return True
+        try:
+            return not input(f"{stage}。按回车执行，输入其他内容取消: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            log.warning(f"[keyboard] 已取消{stage}")
+            return False
+
+    def run_keyboard_cylinder_pick() -> bool:
+        """抓取一件圆柱，反向执行缓存轨迹抬起并返回抓取起点。"""
+        nonlocal recognized_cylinders_added
+        if not recognized_cylinders_added or not keyboard_grasp_points:
+            log.error("[cylinder-pick] 请先执行输入 1，识别并添加圆柱")
+            return False
+        if not all(state is False for state in node._tool_load_state.values()):
+            log.error("[cylinder-pick] 末端仍持料或状态未知，不能开始新抓取")
+            return False
+        all_names = joint_names_for_group("dual_arm_body")
+        initial = node._get_joints(all_names, wait_new=True)
+        if initial is None:
+            return False
+        speed = 0.2
+        pick = validate_reachable_grasp(
+            node, keyboard_grasp_points, speed_scale=speed, planning_start_joints=initial,
+            cylinder_surface_grasp=True,
+        )
+        if pick is None:
+            return False
+        side = pick["pick_side"]
+        pick_group = pick["pick_group"]
+
+        def check_start(traj, stage: str) -> bool:
+            joints = traj.joint_trajectory
+            if not joints.points:
+                log.error(f"[cylinder-pick] {stage}轨迹为空")
+                return False
+            expected = dict(zip(joints.joint_names, joints.points[0].positions))
+            actual = node._get_joints(list(expected), wait_new=True)
+            if actual is None or not _cached_joint_state_matches(expected, actual):
+                log.error(f"[cylinder-pick] {stage}起点与缓存轨迹不符")
+                return False
+            return True
+
+        def execute_checked(traj, stage: str) -> bool:
+            if not confirm_keyboard_motion(stage) or not check_start(traj, stage):
+                return False
+            log.info(f"[cylinder-pick] {stage}")
+            return node._execute_traj(traj)
+
+        approach = pick["pick_approach_traj"]
+        lift = node._reverse_trajectory(approach)
+        to_pre = pick["pick_to_pre_traj"]
+        to_initial = node._reverse_trajectory(to_pre)
+        log.info(f"[cylinder-pick] 已选用 {pick_group}，抬升和返回均使用缓存轨迹")
+
+        if not execute_checked(to_pre, "到抓取预备位"):
+            return False
+        if not confirm_keyboard_motion("抓取直线接近") or not check_start(approach, "抓取直线接近"):
+            return False
+        if not node.set_tool_do(side, 1):
+            return False
+        baseline = node.wait_for_ft_sensor_z(side) if node.use_force_sensors else 0.0
+        if baseline is None or not math.isfinite(baseline):
+            node.set_tool_do(side, 0)
+            return False
+        result = node._execute_approach_with_force_guard(
+            approach, side, baseline, abs(CYLINDER_PRE_GRASP_OFFSET), stage_label="圆柱抓取直线接近",
+        )
+        if result != "success":
+            log.error("[cylinder-pick] 直线接近失败，保持吸附")
+            return False
+        if not execute_checked(lift, "沿缓存轨迹抬回预抓位"):
+            log.warning("[cylinder-pick] 未完成抬升，保持吸附")
+            return False
+        if node.use_force_sensors:
+            after = node.wait_for_ft_sensor_z(side)
+            if after is None or not math.isfinite(after) or (
+                not node.sim_mode and after - baseline <= GRASP_FORCE_Z_INCREASE_THRESHOLD
+            ):
+                log.error("[cylinder-pick] 无法确认吸附成功，保持吸附")
+                return False
+        node._tool_load_state[side] = True
+
+        del keyboard_grasp_points[pick["point_index"]]
+        remaining = [
+            cylinder_geometry_pose(xyz_rpy_to_pose(point["right_body"]))
+            for point in keyboard_grasp_points
+        ]
+        if remaining:
+            scene_updated = node.add_grasp_objects_collision_only(remaining)
+        else:
+            scene_updated = node.remove_grasp_objects_collision_only()
+        if not scene_updated:
+            keyboard_grasp_points.clear()
+            log.error("[cylinder-pick] 已抬起并保持吸附，但圆柱场景更新失败")
+            return False
+        recognized_cylinders_added = bool(remaining)
+        if not execute_checked(to_initial, "沿缓存轨迹返回抓取初始位置"):
+            log.warning("[cylinder-pick] 未完成返回，保持吸附")
+            return False
+        log.info("[cylinder-pick] 已返回抓取初始位置，保持吸附，抓取结束")
+        return True
+
     def execute_step(step: int, source: str, payload: dict) -> bool:
         """执行一个独立步骤；区间和上位机流程均复用此入口。"""
         nonlocal frame_added, frame_agv_drive_duration_sec
@@ -13325,19 +13500,19 @@ def _run_main(
         description = STEP_DESCRIPTIONS[step]
         if source != "keyboard" and step in (1, 2):
             description = (
-                "发送 p,13 识别并添加圆柱障碍物" if step == 1
+                f"发送 {CYLINDER_GRASP_TRIGGER_COMMAND} 识别并添加圆柱障碍物" if step == 1
                 else "识别深框并记录识别位置的实际 AGV 位姿"
             )
+        elif source != "keyboard" and step in (3, 4, 5):
+            description = {
+                3: "AGV 前进并添加深框碰撞模型",
+                4: "抓满四个放置位",
+                5: "AGV 按步骤 3 的时长后退",
+            }[step]
         log.info(f"[{source}][步骤 {step}] {description}")
 
         if sim_mode and source == "keyboard":
-            if step == 4:
-                node._update_simulated_place_slots(
-                    list(PLACE_SLOT_MASKS),
-                    has_material=False,
-                    reason="键盘执行步骤 4，初始化四个空位",
-                )
-            elif step in (7, 14):
+            if step in (7, 14):
                 node._update_simulated_place_slots(
                     list(PLACE_SLOT_MASKS),
                     has_material=True,
@@ -13346,6 +13521,9 @@ def _run_main(
 
         if step == 1:
             if source == "keyboard":
+                if not confirm_keyboard_motion("腰部转到 +20°"):
+                    return False
+                keyboard_grasp_points.clear()
                 body_names = joint_names_for_group("body")
                 body_joints = node._get_joints(body_names, wait_new=True)
                 if body_joints is None:
@@ -13363,12 +13541,15 @@ def _run_main(
                 sim_mode=sim_mode,
                 trigger_command=CYLINDER_GRASP_TRIGGER_COMMAND,
                 sort_by_sj_z=False,
+                fallback_camera_pose_m=(
+                    CYLINDER_FALLBACK_CAMERA_POSE if source == "keyboard" else None
+                ),
             )
             if vision_pose is None:
-                log.error("[grasp-vision] p,13 识别失败")
+                log.error("[grasp-vision] 圆柱识别或位姿转换失败")
                 return False
             if not vision_pose[1]:
-                log.warning("[grasp-vision] p,13 未识别到抓取物体")
+                log.warning("[grasp-vision] 未识别到抓取物体")
                 if recognized_cylinders_added and not node.remove_grasp_objects_collision_only():
                     return False
                 recognized_cylinders_added = False
@@ -13381,6 +13562,8 @@ def _run_main(
                 log.error("[grasp-vision] 添加识别圆柱障碍物失败")
                 return False
             recognized_cylinders_added = True
+            if source == "keyboard":
+                keyboard_grasp_points[:] = vision_pose[1]
             log.info(f"[grasp-vision] 已将 {len(collision_poses)} 个识别圆柱添加到 {SCENE_FRAME} 规划场景")
             return True
         if step == 2:
@@ -13392,7 +13575,11 @@ def _run_main(
                 return True
             return recognize_and_record_deep_frame()
         if step == 3:
+            if source == "keyboard":
+                return run_keyboard_cylinder_pick()
             return drive_to_grasp_and_add_deep_frame()
+        if source == "keyboard" and step in (4, 5):
+            return node.set_dual_tool_do(1 if step == 4 else 0)
         if step == 4:
             log.info(
                 "[pick] 开始抓满四个放置位；命令参数="
@@ -13433,6 +13620,7 @@ def _run_main(
                 return False
             frame_added = False
             recognized_cylinders_added = False
+            keyboard_grasp_points.clear()
             front_obstacles_added = False
             unload_scene_added = False
             unload_place_poses = None
