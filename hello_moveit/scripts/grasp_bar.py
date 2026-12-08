@@ -6,9 +6,9 @@
 G01 MoveIt 演示脚本
 
 功能按 1~15 拆分，键盘可输入单步 ``1`` 或区间 ``1-3``：
-1. 腰部转到 +20° 后识别圆柱，使用相机结果添加圆柱障碍物。
+1. 升降到 0 m、腰部转到 +20° 后识别圆柱，使用相机结果添加圆柱障碍物。
 2. 直接添加前方长方体和左右两侧墙体。
-3. 键盘输入时抓取圆柱并原路抬起，向机器人右侧平移 36 cm，再下降 22 cm 松开并原路上升。
+3. 键盘输入时从固定预抓高度下降抓取圆柱，原路抬起并右移 36 cm，再少下降 3 cm 松开并原路上升。
    上位机流程向 /agv_auto_control_speed 以 20 Hz 发布 linear.x=0.1 m/s，
    持续 max(0, (识别点基座系 x - 0.5) / 0.1) 秒后停车。
    停车后再记录 /agv_position，将识别位置下的深框位姿转换到
@@ -744,7 +744,7 @@ UPPER_COMMAND_STEPS = {
     RETURN_INIT_POSE_TOPIC: (),
 }
 STEP_DESCRIPTIONS = {
-    1: "腰部转到 +20° 后识别圆柱，打印抓取位姿并添加圆柱障碍物",
+    1: "升降到 0 m、腰部转到 +20° 后识别圆柱并添加圆柱障碍物",
     2: "直接添加前方长方体和左右两侧墙体",
     3: "右臂抓取圆柱并抬起，右移 36 cm 后下降、松开并上升",
     4: "双臂同时吸附",
@@ -1104,9 +1104,14 @@ PLACE_JOINTS = {
 
 # 抓取流程默认参数力传感器抓取失败判断参数
 PRE_GRASP_OFFSET = -0.1  # 预备抓取点沿末端坐标系 z 轴外移的距离 [m]
-CYLINDER_PRE_GRASP_OFFSET = -0.17 # 键盘步骤 3，沿末端局部 Z 从圆柱接触点退开 [m]
+# 基座系预抓高度 [m]，由标定圆柱中心 Z=0.66058688 m、半径和原 0.17 m 退距换算。
+CYLINDER_PRE_GRASP_HEIGHT = 0.844587
+CYLINDER_GRASP_ROLL_SJ_X_THRESHOLD = 0.46  # SJ 系圆柱中心 X [m]
+CYLINDER_GRASP_NEAR_ROLL = math.radians(20.0)  # 末端局部 X 轴旋转幅值 [rad]
+CYLINDER_GRASP_NEAR_PRE_HEIGHT_EXTRA = 0.03  # 旋转分支额外抬高预抓位 [m]
 CYLINDER_RIGHT_SHIFT = 0.36  # 沿机器人基座 -Y 平移 [m]
 CYLINDER_PLACE_SHORTENING = 0.03  # 第二段下降比抓取接近少走 [m]
+CYLINDER_PLACE_MIN_FRACTION = 0.60  # 第二段下降允许执行至少六成的直线路径
 CYLINDER_SUCTION_FZ_CHANGE_THRESHOLD = 3.0  # 键盘步骤 3 吸附判定，Fz 变化量 [N]
 GRASP_REVERSE_APPROACH_MAX_START_ERROR = 0.02  # 反放 approach 前允许的末端位置误差 [m]
 GRASP_FORCE_Z_INCREASE_THRESHOLD = 20.0  # q_pre 吸附后相对吸附前 Fz 增量阈值 [N]
@@ -2215,10 +2220,43 @@ def validate_reachable_grasp(
 
             pick_joint_names = joint_names_for_group(pick_group)
             pick_target_pose = xyz_rpy_to_pose(xyz_rpy[xyz_key])
+            pre_offset = PRE_GRASP_OFFSET
             if cylinder_surface_grasp:
+                if point_position is None:
+                    log.warning("[reach] 圆柱缺少有效 SJ 坐标，跳过")
+                    continue
+                # 先沿原姿态计算接触点，再原地旋转末端，避免半径偏移跟着转动。
                 pick_target_pose = pose_offset_local_z(pick_target_pose, -CYLINDER_RADIUS)
-            pre_offset = CYLINDER_PRE_GRASP_OFFSET if cylinder_surface_grasp else PRE_GRASP_OFFSET
+                pre_height = CYLINDER_PRE_GRASP_HEIGHT
+                if point_position[0] < CYLINDER_GRASP_ROLL_SJ_X_THRESHOLD:
+                    q = pick_target_pose.orientation
+                    _, local_x_y, _ = rotate_xyz_by_quat(1.0, 0.0, 0.0, q.x, q.y, q.z, q.w)
+                    # 圆柱轴反向时同步反转局部旋转符号，使末端沿基座系向同一侧倾斜。
+                    roll = -CYLINDER_GRASP_NEAR_ROLL if local_x_y <= 0.0 else CYLINDER_GRASP_NEAR_ROLL
+                    pick_target_pose = pose_rotate_local_rpy(
+                        pick_target_pose, roll, 0.0, 0.0,
+                    )
+                    pre_height += CYLINDER_GRASP_NEAR_PRE_HEIGHT_EXTRA
+                    log.info(
+                        f"[reach] SJ.x={point_position[0]:.6f} m，抓取姿态绕局部 X 轴旋转 "
+                        f"{math.degrees(roll):+g}°（局部 X 的基座系 Y 分量={local_x_y:.4f}）"
+                    )
+                q = pick_target_pose.orientation
+                _, _, axis_z = rotate_xyz_by_quat(0.0, 0.0, 1.0, q.x, q.y, q.z, q.w)
+                rise = pre_height - pick_target_pose.position.z
+                if axis_z >= -1e-6 or rise <= 0.0:
+                    log.warning("[reach] 接触点无法沿末端 -Z 退到固定预抓高度，跳过")
+                    continue
+                pre_offset = rise / axis_z
+                if abs(pre_offset) <= CYLINDER_PLACE_SHORTENING:
+                    log.warning("[reach] 接触点太接近固定预抓高度，右侧下降距离不足，跳过")
+                    continue
             pre_pose = pose_offset_local_z(pick_target_pose, pre_offset)
+            if cylinder_surface_grasp:
+                log.info(
+                    f"[reach] 预抓 Z={pre_pose.position.z:.6f} m，"
+                    f"接触点 Z={pick_target_pose.position.z:.6f} m，下降距离={abs(pre_offset):.4f} m"
+                )
             log.info(
                 f"[reach] 验证点 {point_index + 1}: group={pick_group}, "
                 f"link={pick_link}, frame={pick_frame}, xyz_key={xyz_key}"
@@ -2242,6 +2280,7 @@ def validate_reachable_grasp(
                 planning_start_joints=planning_start_joints,
                 target_ik_collision_check=not cylinder_surface_grasp,
                 approach_collision_check=not cylinder_surface_grasp,
+                approach_min_fraction=1.0 if cylinder_surface_grasp else CART_MIN_FRACTION,
             )
             if picked is None:
                 log.warning(f"[reach] 点 {point_index + 1} / {pick_group}: 不可达")
@@ -2266,6 +2305,7 @@ def validate_reachable_grasp(
                 "pick_xyz_key": xyz_key,
                 "pick_joint_names": pick_joint_names,
                 "pick_target_pose": pick_target_pose,
+                "pick_approach_distance": abs(pre_offset),
                 "pick_collision_pose": pick_collision_pose,
                 "pick_q_pre": q_pre,
                 "pick_q_target": q_target,
@@ -7257,6 +7297,7 @@ class G01Demo(Node):
         base_state: Mapping[str, float] | None = None,
         sample_period: float | None = None,
         label: str = "轨迹",
+        verbose: bool = True,
     ) -> bool:
         """只校验轨迹的机器人自碰撞，忽略与 world/attached 物体的接触。
 
@@ -7318,14 +7359,15 @@ class G01Demo(Node):
                 if _is_robot_self_contact(contact)
             ]
             if self_contacts:
-                details = ", ".join(
-                    f"{contact.contact_body_1}<->{contact.contact_body_2}"
-                    for contact in self_contacts[:5]
-                )
-                log.info(
-                    f"[self-collision] {label} 存在机器人自碰撞: "
-                    f"point={index}, {details}"
-                )
+                if verbose:
+                    details = ", ".join(
+                        f"{contact.contact_body_1}<->{contact.contact_body_2}"
+                        for contact in self_contacts[:5]
+                    )
+                    log.info(
+                        f"[self-collision] {label} 存在机器人自碰撞: "
+                        f"point={index}, {details}"
+                    )
                 return False
 
             # GetStateValidity 的 valid=False 还可能仅表示 world/attached 物体
@@ -7347,6 +7389,9 @@ class G01Demo(Node):
                     f"无法确认是否仅为物体碰撞: point={index}"
                 )
                 return False
+
+        if not verbose:
+            return True
 
         ignored_text = ""
         if ignored_object_pairs:
@@ -8119,6 +8164,7 @@ class G01Demo(Node):
         planning_start_joints: Mapping[str, float] | None = None,
         target_ik_collision_check: bool = True,
         approach_collision_check: bool = True,
+        approach_min_fraction: float = CART_MIN_FRACTION,
     ):
         """从 target_pose 的多个 IK 解里挑可用的一组。
 
@@ -8142,21 +8188,15 @@ class G01Demo(Node):
             return None
         if target_seeds is None:
             candidates = self._solve_ik_multi(
-                group,
-                link,
-                target_pose,
-                joint_names,
-                n_candidates,
-                avoid_collisions=target_ik_collision_check,
-                plan_frame=plan_frame,
+                group, link, target_pose, joint_names, n_candidates,
+                avoid_collisions=target_ik_collision_check, plan_frame=plan_frame,
                 planning_start_joints=planning_start_joints,
             )
         else:
             candidates = self._solve_ik_from_seeds(
                 group, link, target_pose, joint_names,
                 [{**planning_start_joints, **seed} for seed in target_seeds],
-                avoid_collisions=target_ik_collision_check,
-                plan_frame=plan_frame,
+                avoid_collisions=target_ik_collision_check, plan_frame=plan_frame,
             )
         if not candidates:
             log.error("[grasp-select] target_pose 在该 group 上没有任何 IK 解")
@@ -8181,6 +8221,7 @@ class G01Demo(Node):
                 joint_names=joint_names,
                 plan_frame=plan_frame,
                 avoid_collisions=approach_collision_check,
+                min_fraction=approach_min_fraction,
                 verbose=False,
             )
             if retreat_traj is None:
@@ -13428,10 +13469,11 @@ def _run_main(
             return {**state, **dict(zip(joints.joint_names, joints.points[-1].positions))}
 
         def plan_followup(target: Pose, start: Mapping[str, float], *,
-                          avoid_collisions: bool, stage: str) -> RobotTrajectory | None:
+                          avoid_collisions: bool, stage: str,
+                          min_fraction: float = 1.0) -> RobotTrajectory | None:
             trajectory = node.plan_cartesian_line(
                 pick_group, link, target, joint_names=pick_names, start_joints=start,
-                speed_scale=speed, plan_frame=SCENE_FRAME, min_fraction=1.0,
+                speed_scale=speed, plan_frame=SCENE_FRAME, min_fraction=min_fraction,
                 avoid_collisions=avoid_collisions,
             )
             if trajectory is None or not trajectory.joint_trajectory.points:
@@ -13458,13 +13500,29 @@ def _run_main(
         release_pose = node._get_link_pose_fk(link, joints=at_right, plan_frame=SCENE_FRAME)
         if release_pose is None:
             return False
-        descent_distance = abs(CYLINDER_PRE_GRASP_OFFSET) - CYLINDER_PLACE_SHORTENING
-        release_pose.position.z -= descent_distance
+        descent_start_z = release_pose.position.z
+        approach_distance = pick["pick_approach_distance"]
+        requested_descent = approach_distance - CYLINDER_PLACE_SHORTENING
+        release_pose.position.z -= requested_descent
         descent = plan_followup(
             release_pose, at_right, avoid_collisions=False, stage="右侧下降",
+            min_fraction=CYLINDER_PLACE_MIN_FRACTION,
         )
         if descent is None:
             return False
+        descent_end = node._get_link_pose_fk(
+            link, joints=motion_endpoint(at_right, descent), plan_frame=SCENE_FRAME,
+        )
+        if descent_end is None:
+            return False
+        descent_distance = descent_start_z - descent_end.position.z
+        if not math.isfinite(descent_distance) or descent_distance <= 0.0:
+            log.error("[cylinder-pick] 右侧下降轨迹没有有效下降距离")
+            return False
+        log.info(
+            f"[cylinder-pick] 右侧下降已缓存：实际 {descent_distance * 100:.1f} cm，"
+            f"请求 {requested_descent * 100:.1f} cm"
+        )
         rise = node._reverse_trajectory(descent)
         log.info(f"[cylinder-pick] 已选用 {pick_group}，已缓存抓取和右侧放开轨迹")
 
@@ -13476,7 +13534,7 @@ def _run_main(
         if baseline is None or not math.isfinite(baseline):
             return False
         result = node._execute_approach_with_force_guard(
-            approach, side, baseline, abs(CYLINDER_PRE_GRASP_OFFSET), stage_label="圆柱抓取直线接近",
+            approach, side, baseline, approach_distance, stage_label="圆柱抓取直线接近",
         )
         if result != "success":
             log.error("[cylinder-pick] 抓取下降未完成")
@@ -13565,7 +13623,7 @@ def _run_main(
 
         if step == 1:
             if source == "keyboard":
-                if not confirm_keyboard_motion("腰部转到 +20°"):
+                if not confirm_keyboard_motion("升降到 0 m、腰部转到 +20°"):
                     return False
                 keyboard_grasp_points.clear()
                 body_names = joint_names_for_group("body")
@@ -13573,11 +13631,11 @@ def _run_main(
                 if body_joints is None:
                     log.error("[grasp-vision] 读取当前升降和腰部关节失败")
                     return False
-                target = dict(body_joints, body_joint2=math.radians(20.0))
+                target = {"body_joint1": 0.0, "body_joint2": math.radians(30.0)}
                 if not node.plan_execute_joint_waypoints(
                     "body", 0.2, body_names, [target], start_joints=body_joints,
                 ):
-                    log.error("[grasp-vision] 腰部转到 +20° 失败，终止本次识别")
+                    log.error("[grasp-vision] 升降或腰部未达到识别位置，终止本次识别")
                     return False
             vision_pose = read_vision_object_pose(
                 node,
