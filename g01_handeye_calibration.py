@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
+
 """G01 固定头部相机的眼在手外标定，支持 left/right 两条六轴臂。
+让棋盘在初始姿态就斜对相机约 15°–25°。 
 python3 g01_handeye_calibration.py --arm right --mode real --preview --start-camera
 ros2 topic echo /driver_report/camera_motor_info pkg_msg_define/msg/MotorRuntimeInfo
 功能position: 0.749996542930603标定位置
-  1. 从当前末端位姿出发，先采 12 个纯平移点，再采 6 个绕不同轴的姿态点。
+  1. 从当前末端位姿出发，先规划 12 个纯平移点，再规划 12 个姿态点（6 个单轴，6 个双轴组合）。
      平移方向由模型 camera_link 定义，横向和光轴幅度见文件开头的参数区。
      平移结束和验收结束时回到初始关节位置，检查棋盘及机器人重复性。
   2. MoveIt 先做带碰撞检查的 IK，再从上一段的实际规划终点规划下一段。
@@ -13,6 +15,7 @@ ros2 topic echo /driver_report/camera_motor_info pkg_msg_define/msg/MotorRuntime
      棋盘有 11×8 个内角点。每次停车并等待后，检查连续配对的图像中棋盘是否稳定，
      再通过 MoveIt FK 和 solvePnP 得到一对位姿。运动中监视关节、相机和棋盘位姿一致性。
      训练样本及未参与求解的验收位姿，棋盘内角点最大三维偏差都通过参数区的门限才写入 JSON。
+     日志显示逐点 FK/视觉对比，JSON 记录训练和独立验收的最大误差及点号。
      这是手眼标定的一致性门限。整机抓取的 4 mm 要求须独立实测。相机、头部和躯干须固定，
      棋盘必须刚性安装。实机前在 MoveIt 规划场景中配置板、支架和障碍物。
   4. --mode sim 只规划并执行轨迹，跳过相机、采样与求解。
@@ -73,8 +76,9 @@ from sensor_msgs.msg import CameraInfo, Image, JointState
 # ==================== 实机标定常调参数 ====================
 # 采样范围与运动。带命令行选项的参数可临时覆盖本次运行。
 TRANSLATION_M = 0.035  # --translation-m，彩色相机 X/Y 单侧位移，米。棋盘横向出画时减小。
-DEPTH_TRANSLATION_M = 0.07  # --depth-translation-m，光轴 Z 单侧位移，米。远端无解或近端出画时减小。
+DEPTH_TRANSLATION_M = 0.06  # --depth-translation-m，光轴 Z 单侧位移，米。远端无解或近端出画时减小。
 ROTATION_DEG = 20.0  # --rotation-deg，每个旋转轴的单侧转角，度。旋转覆盖不足时可增大，确认棋盘保持入镜。
+COMBINED_ROTATION_SCALE = 0.7  # 双轴姿态中每轴使用的转角比例。组合姿态使棋盘出画时可减小。
 SPEED_SCALE = 0.03  # --speed，关节速度和加速度上限的比例，范围 (0, 1]。运动抖动时先降速。
 MAX_JOINT_TRAVEL_DEG = 90.0  # --max-joint-travel-deg，单段轨迹里任一关节累计转角上限，度。
 MAX_DETOUR_DEG = 30.0  # --max-detour-deg，单段关节空间轨迹超过直达距离的角度上限，度。减小可限制绕行。
@@ -115,6 +119,10 @@ AXIAL_OFFSETS = ((1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0,
 POSITION_OFFSETS = AXIAL_OFFSETS + (
     (1, 1, 0), (-1, -1, 0), (0, 1, 1), (0, -1, -1), (1, 0, -1), (-1, 0, 1),
 )
+ORIENTATION_OFFSETS = AXIAL_OFFSETS + tuple(
+    tuple(component * COMBINED_ROTATION_SCALE for component in angles)
+    for angles in ((1, 1, 0), (-1, -1, 0), (1, 0, 1), (-1, 0, -1), (0, 1, -1), (0, -1, 1))
+)
 VALIDATION_OFFSETS = (
     ((0.5, -0.5, 1), ZERO),
     ((-0.5, 0.5, -1), ZERO),
@@ -140,6 +148,30 @@ class MotionCheck:
     next_check: float = 0.0
     pending: object = None
     bad_frames: int = 0
+
+
+@dataclass(frozen=True)
+class RelativeMotion:
+    fk_angle_deg: float
+    vision_angle_deg: float
+    fk_distance_m: float
+    vision_distance_m: float
+
+    @property
+    def angle_error_deg(self):
+        return abs(self.fk_angle_deg - self.vision_angle_deg)
+
+    @property
+    def distance_error_m(self):
+        return abs(self.fk_distance_m - self.vision_distance_m)
+
+    def rotation_report(self):
+        return (f"转角 FK {self.fk_angle_deg:.2f}° / 视觉 {self.vision_angle_deg:.2f}°，"
+                f"差 {self.angle_error_deg:.2f}°")
+
+    def distance_report(self):
+        return (f"位移 FK {self.fk_distance_m * 1000:.2f} / 视觉 {self.vision_distance_m * 1000:.2f} mm，"
+                f"差 {self.distance_error_m * 1000:.2f} mm")
 
 
 def stamp_ns(stamp):
@@ -188,14 +220,27 @@ def relative_motion_errors(reference, fk, camera):
     reference_camera = np.asarray(reference["T_camera_board"])
     fk_angle = Rotation.from_matrix(reference_fk[:3, :3].T @ fk[:3, :3]).magnitude()
     camera_angle = Rotation.from_matrix(reference_camera[:3, :3].T @ camera[:3, :3]).magnitude()
-    displacement_error = abs(np.linalg.norm(fk[:3, 3] - reference_fk[:3, 3])
-                             - np.linalg.norm(camera[:3, 3] - reference_camera[:3, 3]))
-    return math.degrees(fk_angle), math.degrees(abs(fk_angle - camera_angle)), displacement_error
+    return RelativeMotion(
+        math.degrees(fk_angle), math.degrees(camera_angle),
+        float(np.linalg.norm(fk[:3, 3] - reference_fk[:3, 3])),
+        float(np.linalg.norm(camera[:3, 3] - reference_camera[:3, 3])),
+    )
 
 
 def calibrated_board_error(model, fk, camera):
     return board_point_error(fk @ np.asarray(model["T_ee_board"]),
                              np.asarray(model["T_base_camera"]) @ camera)
+
+
+def validation_errors(model, fk, camera):
+    predicted = fk @ np.asarray(model["T_ee_board"])
+    observed = np.asarray(model["T_base_camera"]) @ camera
+    angle = Rotation.from_matrix(predicted[:3, :3].T @ observed[:3, :3]).magnitude()
+    return {
+        "board_translation_error_mm": 1000 * float(np.linalg.norm(predicted[:3, 3] - observed[:3, 3])),
+        "board_rotation_error_deg": math.degrees(angle),
+        "max_board_point_error_mm": 1000 * board_point_error(predicted, observed),
+    }
 
 
 def solve_handeye(samples, cv):
@@ -234,8 +279,9 @@ def solve_handeye(samples, cv):
         board_in_ee[:3, :3] = mean_rotation.as_matrix()
         trans_errors = np.linalg.norm(positions - board_in_ee[:3, 3], axis=1)
         angle_errors = (mean_rotation.inv() * rotations).magnitude()
-        max_board_error = max(board_point_error(f @ board_in_ee, transform @ c)
-                              for f, c in zip(fk, camera))
+        board_errors = [board_point_error(f @ board_in_ee, transform @ c) for f, c in zip(fk, camera)]
+        trans_worst, rotation_worst, board_worst = (int(np.argmax(errors))
+                                                   for errors in (trans_errors, angle_errors, board_errors))
         rmse_m = float(np.sqrt(np.mean(trans_errors**2)))
         rmse_rad = float(np.sqrt(np.mean(angle_errors**2)))
         # 用棋盘对角线将角度误差转换为同量纲的长度，比较四种算法。
@@ -246,7 +292,12 @@ def solve_handeye(samples, cv):
             "quaternion_xyzw": Rotation.from_matrix(rotation).as_quat().tolist(),
             "board_translation_rmse_mm": 1000 * rmse_m,
             "board_rotation_rmse_deg": math.degrees(rmse_rad),
-            "max_board_point_error_mm": 1000 * max_board_error,
+            "board_translation_max_mm": 1000 * float(trans_errors[trans_worst]),
+            "board_translation_max_sample_index": samples[trans_worst].get("index", trans_worst),
+            "board_rotation_max_deg": math.degrees(angle_errors[rotation_worst]),
+            "board_rotation_max_sample_index": samples[rotation_worst].get("index", rotation_worst),
+            "max_board_point_error_mm": 1000 * board_errors[board_worst],
+            "max_board_point_error_sample_index": samples[board_worst].get("index", board_worst),
             "score_m": score,
         })
     if not results:
@@ -255,8 +306,9 @@ def solve_handeye(samples, cv):
     best = next((result for result in results
                  if result["max_board_point_error_mm"] <= MAX_CALIBRATION_ERROR_MM), None)
     if best is None:
-        error = min(result["max_board_point_error_mm"] for result in results)
-        raise RuntimeError(f"标定样本最大点位偏差最低仍为 {error:.2f} mm，"
+        closest = min(results, key=lambda result: result["max_board_point_error_mm"])
+        error, index = closest["max_board_point_error_mm"], closest["max_board_point_error_sample_index"]
+        raise RuntimeError(f"标定样本最大点位偏差最低仍为 {error:.2f} mm（{closest['method']}，点 {index}），"
                            f"超过 {MAX_CALIBRATION_ERROR_MM:g} mm，请检查棋盘安装和机械臂运动学。")
     return {"best": best, "methods": results}
 
@@ -679,10 +731,11 @@ class Calibration(Node):
             future, camera = check.pending
             check.pending = None
             fk = self.fk_matrix(future.result(), self.base)
-            fk_angle, angle_error, distance_error = relative_motion_errors(check.anchor, fk, camera)
-            mismatch = (angle_error > MOTION_MAX_ROTATION_DIFF_DEG
-                        or (fk_angle <= MOTION_TRANSLATION_ONLY_DEG and distance_error > MOTION_MAX_ERROR_M))
-            detail = f"FK/视觉位移长度差 {distance_error * 1000:.2f} mm、相对转角差 {angle_error:.2f}°"
+            motion = relative_motion_errors(check.anchor, fk, camera)
+            mismatch = (motion.angle_error_deg > MOTION_MAX_ROTATION_DIFF_DEG
+                        or (motion.fk_angle_deg <= MOTION_TRANSLATION_ONLY_DEG
+                            and motion.distance_error_m > MOTION_MAX_ERROR_M))
+            detail = f"{motion.rotation_report()}，{motion.distance_report()}"
             if check.model is not None:
                 error = calibrated_board_error(check.model, fk, camera)
                 mismatch |= error > MOTION_MAX_ERROR_M
@@ -894,7 +947,7 @@ class Calibration(Node):
         candidates = (
             [("Position", offset, ZERO) for offset in POSITION_OFFSETS]
             + [("Position check", None, None)]
-            + [("Orientation", ZERO, angles) for angles in AXIAL_OFFSETS]
+            + [("Orientation", ZERO, angles) for angles in ORIENTATION_OFFSETS]
             + [("Validation", offset, angles) for offset, angles in VALIDATION_OFFSETS]
             + [("Final check", None, None)]
         )
@@ -954,9 +1007,8 @@ class Calibration(Node):
 
         planned = Counter(stage for _, stage, _ in segments)
         positions, orientations = planned["Position"], planned["Orientation"]
-        if (positions + orientations + 1 < self.args.min_samples
-                or orientations < 3 or positions < 6 or not 1.5 <= positions / orientations <= 2.5):
-            raise RuntimeError(f"可达位置点 {positions}、姿态点 {orientations}，覆盖或比例不足。")
+        if positions + orientations + 1 < self.args.min_samples or orientations < 3 or positions < 6:
+            raise RuntimeError(f"可达位置点 {positions}、姿态点 {orientations}，采样数量不足。")
         if np.linalg.matrix_rank([candidates[index - 1][1] for index, stage, _ in segments
                                   if stage == "Position"]) < 3:
             raise RuntimeError("可达平移点未覆盖三个独立方向。")
@@ -1036,51 +1088,84 @@ class Calibration(Node):
 
             fk, camera = np.asarray(sample["T_base_ee"]), np.asarray(sample["T_camera_board"])
             if stage == "Position":
+                comparisons = []
                 for previous in samples:
-                    fk_angle, angle_error, distance_error = relative_motion_errors(previous, fk, camera)
-                    if (fk_angle > MAX_POSITION_FK_ROTATION_DEG
-                            or angle_error > MAX_POSITION_ROTATION_DIFF_DEG
-                            or distance_error > MAX_REPEAT_ERROR_M):
+                    motion = relative_motion_errors(previous, fk, camera)
+                    comparisons.append((previous["index"], motion))
+                    if (motion.fk_angle_deg > MAX_POSITION_FK_ROTATION_DEG
+                            or motion.angle_error_deg > MAX_POSITION_ROTATION_DIFF_DEG
+                            or motion.distance_error_m > MAX_REPEAT_ERROR_M):
                         raise RuntimeError(f"平移点 {index} 与点 {previous['index']} 不一致，"
-                                           f"FK 转角 {fk_angle:.2f}°、FK/视觉转角差 {angle_error:.2f}°、"
-                                           f"位移长度差 {distance_error * 1000:.2f} mm。请检查棋盘和机械臂运动学。")
+                                           f"{motion.rotation_report()}，{motion.distance_report()}。"
+                                           "请检查棋盘和机械臂运动学。")
+                rotation_index, rotation_check = max(comparisons, key=lambda item: item[1].angle_error_deg)
+                distance_index, distance_check = max(comparisons, key=lambda item: item[1].distance_error_m)
+                self.get_logger().info(f"平移点 {index} [{len(comparisons)} 组比较] "
+                                       f"最大转角差对应点 {rotation_index}，{rotation_check.rotation_report()}。"
+                                       f"最大位移差对应点 {distance_index}，{distance_check.distance_report()}。")
                 samples.append(sample)
             elif stage == "Orientation":
-                _, angle_error, _ = relative_motion_errors(anchor, fk, camera)
-                if angle_error > MAX_ORIENTATION_ROTATION_DIFF_DEG:
-                    raise RuntimeError(f"姿态点 {index} 的 FK/视觉相对转角差 {angle_error:.2f}°，"
-                                       f"超过 {MAX_ORIENTATION_ROTATION_DIFF_DEG:g}°。")
+                motion = relative_motion_errors(anchor, fk, camera)
+                detail = f"{motion.rotation_report()}，{motion.distance_report()}"
+                if motion.angle_error_deg > MAX_ORIENTATION_ROTATION_DIFF_DEG:
+                    raise RuntimeError(f"姿态点 {index} 相对初始点，{detail}，"
+                                       f"转角差超过 {MAX_ORIENTATION_ROTATION_DIFF_DEG:g}°。")
+                self.get_logger().info(f"姿态点 {index} 相对初始点，{detail}。")
                 samples.append(sample)
             elif stage == "Validation":
-                error = calibrated_board_error(model, fk, camera)
-                if error > MAX_CALIBRATION_ERROR_M:
-                    raise RuntimeError(f"独立标定验收点 {index} 最大点位偏差 {error * 1000:.2f} mm，"
+                motion = relative_motion_errors(anchor, fk, camera)
+                errors = validation_errors(model, fk, camera)
+                error_mm = errors["max_board_point_error_mm"]
+                self.get_logger().info(f"独立验收点 {index} 相对初始点，{motion.rotation_report()}，"
+                                       f"{motion.distance_report()}。"
+                                       f"棋盘原点偏差 {errors['board_translation_error_mm']:.2f} mm，"
+                                       f"姿态偏差 {errors['board_rotation_error_deg']:.2f}°，"
+                                       f"角点最大偏差 {error_mm:.2f} mm。")
+                if error_mm > MAX_CALIBRATION_ERROR_MM:
+                    raise RuntimeError(f"独立标定验收点 {index} 最大点位偏差 {error_mm:.2f} mm，"
                                        f"超过 {MAX_CALIBRATION_ERROR_MM:g} mm。")
-                sample["max_board_point_error_mm"] = error * 1000
+                sample.update(errors)
                 validation.append(sample)
-                self.get_logger().info(f"独立验收点 {index} 最大点位偏差 {error * 1000:.2f} mm。")
             else:
                 self.require_close(sample["joint_positions_rad_or_m"], reference, self.arm, 0.005,
                                    "未能重复到达初始关节位置")
                 error = board_point_error(np.asarray(anchor["T_camera_board"]), camera)
+                motion = relative_motion_errors(anchor, fk, camera)
+                self.get_logger().info(f"回初始位置复查点 {index}，{motion.rotation_report()}，{motion.distance_report()}，"
+                                       f"棋盘角点最大偏移 {error * 1000:.2f} mm。")
                 if error > MAX_REPEAT_ERROR_M:
                     raise RuntimeError(f"返回初始关节位置后棋盘偏移 {error * 1000:.2f} mm，"
                                        "请检查棋盘安装、关节零点及重复定位。")
                 checks.append({"index": index, "max_board_point_error_mm": error * 1000})
 
         if calibration is not None:
-            maximum = max(sample["max_board_point_error_mm"] for sample in validation)
+            translation_worst = max(validation, key=lambda sample: sample["board_translation_error_mm"])
+            rotation_worst = max(validation, key=lambda sample: sample["board_rotation_error_deg"])
+            corner_worst = max(validation, key=lambda sample: sample["max_board_point_error_mm"])
+            maximum = corner_worst["max_board_point_error_mm"]
             data = {
                 "arm": self.args.arm, "base_frame": self.base, "end_effector_frame": self.tip,
                 "camera_frame": anchor["camera_frame"], "head_joint_rad": reference["head_joint"],
                 "pattern_inner_corners": list(PATTERN), "square_size_m": SQUARE_M,
                 "samples": samples, "reference_checks": checks, "validation_samples": validation,
+                "validation_max_board_translation_error_mm": translation_worst["board_translation_error_mm"],
+                "validation_max_board_translation_error_sample_index": translation_worst["index"],
+                "validation_max_board_rotation_error_deg": rotation_worst["board_rotation_error_deg"],
+                "validation_max_board_rotation_error_sample_index": rotation_worst["index"],
                 "validation_max_board_point_error_mm": maximum,
+                "validation_max_board_point_error_sample_index": corner_worst["index"],
                 "validation_limit_mm": MAX_CALIBRATION_ERROR_MM,
                 "calibration": calibration,
             }
             output = self.save(data)
-            self.get_logger().info(f"{calibration['best']['method']} 独立标定验收最大点位偏差 {maximum:.2f} mm，"
+            best = calibration["best"]
+            self.get_logger().info(f"{best['method']} 训练最大误差，"
+                                   f"原点 {best['board_translation_max_mm']:.2f} mm（点 {best['board_translation_max_sample_index']}），"
+                                   f"姿态 {best['board_rotation_max_deg']:.2f}°（点 {best['board_rotation_max_sample_index']}），"
+                                   f"角点 {best['max_board_point_error_mm']:.2f} mm（点 {best['max_board_point_error_sample_index']}）。")
+            self.get_logger().info(f"独立验收最大误差，原点 {translation_worst['board_translation_error_mm']:.2f} mm"
+                                   f"（点 {translation_worst['index']}），姿态 {rotation_worst['board_rotation_error_deg']:.2f}°"
+                                   f"（点 {rotation_worst['index']}），角点 {maximum:.2f} mm（点 {corner_worst['index']}），"
                                    f"上限 {MAX_CALIBRATION_ERROR_MM:g} mm。已保存到 {output}。")
 
 
@@ -1130,7 +1215,7 @@ def main():
                  "capture_timeout", "max_skew", "max_reprojection"):
         if not math.isfinite(getattr(args, name)) or getattr(args, name) <= 0:
             parser.error(f"--{name.replace('_', '-')} 必须为正数")
-    max_samples = 1 + len(POSITION_OFFSETS) + len(AXIAL_OFFSETS)
+    max_samples = 1 + len(POSITION_OFFSETS) + len(ORIENTATION_OFFSETS)
     if args.speed > 1 or not 5 <= args.min_samples <= max_samples:
         parser.error(f"--speed 须在 (0, 1]，--min-samples 须在 [5, {max_samples}]")
     if args.capture_timeout <= args.settle:
