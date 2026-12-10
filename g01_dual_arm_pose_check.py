@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""执行 G01 双臂的指定关节姿态，再用关节反馈和 MoveIt FK 报告到位误差。"""
+"""将 G01 双臂移动到指定末端位姿，再用关节反馈和 MoveIt FK 报告到位误差。"""
 
 import argparse
 import math
@@ -8,9 +8,10 @@ import time
 import numpy as np
 import rclpy
 from action_msgs.msg import GoalStatus
+from geometry_msgs.msg import PoseStamped
 from moveit_msgs.action import MoveGroup
 from moveit_msgs.msg import Constraints, JointConstraint, MoveItErrorCodes, RobotState
-from moveit_msgs.srv import GetPositionFK
+from moveit_msgs.srv import GetPositionFK, GetPositionIK
 from rclpy.action import ActionClient
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
@@ -21,15 +22,14 @@ from sensor_msgs.msg import JointState
 
 BASE_FRAME = "moveit_base_link"
 ARMS = (
-    ("左臂", "l", "l_base_link", "l_tool", (37, -63, -55, -48, 88, 39)),
-    ("右臂", "r", "r_base_link", "r_tool", (-37, 63, 55, 48, -88, -39)),
+    ("左臂", "l", "left_arm", "l_base_link", "l_tool",
+     (0.333844, 0.181994, 1.166620), (-0.319311, -0.273564, 0.840812, 0.340938)),
+    ("右臂", "r", "right_arm", "r_base_link", "r_tool",
+     (0.333844, -0.181994, 1.166620), (-0.319311, 0.273564, 0.840812, -0.340938)),
 )
-TARGET_JOINTS = {
-    f"{side}_arm_joint{axis}": math.radians(degrees)
-    for _, side, _, _, angles in ARMS
-    for axis, degrees in enumerate(angles, 1)
-}
-REQUIRED_JOINTS = (*TARGET_JOINTS, "base_joint1", "base_joint2", "body_joint1", "body_joint2", "head_joint")
+ARM_JOINTS = {side: tuple(f"{side}_arm_joint{axis}" for axis in range(1, 7)) for side in ("l", "r")}
+REQUIRED_JOINTS = (*ARM_JOINTS["l"], *ARM_JOINTS["r"],
+                   "base_joint1", "base_joint2", "body_joint1", "body_joint2", "head_joint")
 FK_LINKS = [BASE_FRAME, "l_base_link", "r_base_link", "l_tool", "r_tool"]
 
 
@@ -48,6 +48,15 @@ def pose_matrix(pose):
     return matrix
 
 
+def tool_target(xyz, quaternion):
+    target = PoseStamped()
+    target.header.frame_id = BASE_FRAME
+    target.pose.position.x, target.pose.position.y, target.pose.position.z = xyz
+    q = Rotation.from_quat(quaternion).as_quat().tolist()
+    target.pose.orientation.x, target.pose.orientation.y, target.pose.orientation.z, target.pose.orientation.w = q
+    return target
+
+
 def format_vector(values, digits):
     return "(" + ", ".join(f"{value:.{digits}f}" for value in values) + ")"
 
@@ -58,8 +67,8 @@ def print_pose(label, pose):
           f"quaternion xyzw {format_vector(quat, 6)}")
 
 
-def print_report(target_poses, actual_poses, actual_joints):
-    for label, side, arm_base, tool, _ in ARMS:
+def print_report(target_poses, actual_poses, target_joints, actual_joints):
+    for label, side, _, arm_base, tool, _, _ in ARMS:
         print(f"\n{label} {tool}")
         for frame in (BASE_FRAME, arm_base):
             target = np.linalg.solve(target_poses[frame], target_poses[tool])
@@ -74,9 +83,8 @@ def print_report(target_poses, actual_poses, actual_joints):
                   f"距离 {np.linalg.norm(delta_mm):.3f} mm  姿态偏差 {angle_deg:.4f}°")
 
         print("  关节        目标 (°)     反馈 (°)     反馈−目标 (°)")
-        for axis in range(1, 7):
-            name = f"{side}_arm_joint{axis}"
-            target_deg = math.degrees(TARGET_JOINTS[name])
+        for axis, name in enumerate(ARM_JOINTS[side], 1):
+            target_deg = math.degrees(target_joints[name])
             actual_deg = math.degrees(actual_joints[name])
             print(f"  J{axis}       {target_deg:10.4f}   {actual_deg:10.4f}   {actual_deg - target_deg:+12.4f}")
 
@@ -89,6 +97,7 @@ class DualArmPoseCheck(Node):
         self.create_subscription(JointState, args.joint_topic, self.on_joints, qos_profile_sensor_data)
         self.move = ActionClient(self, MoveGroup, "/move_action")
         self.fk = self.create_client(GetPositionFK, "/compute_fk")
+        self.ik = self.create_client(GetPositionIK, "/compute_ik")
 
     def on_joints(self, msg):
         joints = dict(zip(msg.name, msg.position))
@@ -130,7 +139,25 @@ class DualArmPoseCheck(Node):
         return {link: pose_matrix(pose.pose)
                 for link, pose in zip(response.fk_link_names, response.pose_stamped)}
 
-    def move_arms(self, start):
+    def solve_arm_ik(self, label, side, group, tool, target, seed):
+        request = GetPositionIK.Request()
+        ik = request.ik_request
+        ik.group_name, ik.ik_link_name = group, tool
+        ik.robot_state = robot_state(seed)
+        ik.pose_stamped = target
+        ik.avoid_collisions = True
+        ik.timeout.sec = 1
+        response = self.wait_result(self.ik.call_async(request), 5.0, f"{label} MoveIt IK")
+        if response.error_code.val != MoveItErrorCodes.SUCCESS:
+            raise RuntimeError(f"{label} IK 失败，MoveIt 错误码 {response.error_code.val}。")
+        state = response.solution.joint_state
+        solution = dict(zip(state.name, state.position))
+        names = ARM_JOINTS[side]
+        if not all(name in solution and math.isfinite(solution[name]) for name in names):
+            raise RuntimeError(f"{label} IK 返回的关节解不完整或包含无效值。")
+        return {name: solution[name] for name in names}
+
+    def move_arms(self, start, target_joints):
         goal = MoveGroup.Goal()
         goal.request.group_name = "dual_arm"
         goal.request.start_state = robot_state(start)
@@ -141,7 +168,7 @@ class DualArmPoseCheck(Node):
         goal.request.goal_constraints = [Constraints(joint_constraints=[
             JointConstraint(joint_name=name, position=position, weight=1.0,
                             tolerance_above=0.001, tolerance_below=0.001)
-            for name, position in TARGET_JOINTS.items()
+            for name, position in target_joints.items()
         ])]
         goal.planning_options.plan_only = self.args.plan_only
         self.get_logger().info("开始规划双臂目标姿态。" if self.args.plan_only else "开始规划及执行双臂目标姿态。")
@@ -171,15 +198,22 @@ class DualArmPoseCheck(Node):
             raise RuntimeError("MoveIt /move_action 不可用。")
         if not self.fk.wait_for_service(timeout_sec=5.0):
             raise RuntimeError("MoveIt /compute_fk 不可用。")
+        if not self.ik.wait_for_service(timeout_sec=5.0):
+            raise RuntimeError("MoveIt /compute_ik 不可用。")
         start = self.fresh_joints()
-        target_poses = self.forward_poses({**start, **TARGET_JOINTS})
-        self.move_arms(start)
+        target_poses = self.forward_poses(start)
+        target_joints = {}
+        for label, side, group, _, tool, xyz, quat in ARMS:
+            target = tool_target(xyz, quat)
+            target_joints.update(self.solve_arm_ik(label, side, group, tool, target, {**start, **target_joints}))
+            target_poses[tool] = target_poses[BASE_FRAME] @ pose_matrix(target.pose)
+        self.move_arms(start, target_joints)
         if self.args.plan_only:
             print("双臂规划通过。")
             return
         actual_joints = self.fresh_joints(delay=self.args.settle)
         actual_poses = self.forward_poses(actual_joints)
-        print_report(target_poses, actual_poses, actual_joints)
+        print_report(target_poses, actual_poses, target_joints, actual_joints)
 
 
 def main():

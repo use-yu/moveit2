@@ -63,7 +63,7 @@ detector = cv2.aruco.ArucoDetector(aruco_dict, params)
 
 target_ids = {23, 33}
 
-marker_length = 0.0545  # meters (确认这个长度与角点定义一致)
+marker_length = 0.06  # meters (确认这个长度与角点定义一致)
 
 half_len = marker_length / 2.0
 obj_points = np.array([
