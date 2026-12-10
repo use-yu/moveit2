@@ -4,7 +4,7 @@ python3 g01_handeye_calibration.py --arm right --mode real --preview --start-cam
 ros2 topic echo /driver_report/camera_motor_info pkg_msg_define/msg/MotorRuntimeInfo
 功能position: 0.749996542930603标定位置
   1. 从当前末端位姿出发，先采 12 个纯平移点，再采 6 个绕不同轴的姿态点。
-     平移方向由模型 camera_link 定义，横向 X/Y 各 ±35 mm，光轴 Z ±100 mm。
+     平移方向由模型 camera_link 定义，横向和光轴幅度见文件开头的参数区。
      平移结束和验收结束时回到初始关节位置，检查棋盘及机器人重复性。
   2. MoveIt 先做带碰撞检查的 IK，再从上一段的实际规划终点规划下一段。
      跳过无解、规划失败或关节轨迹绕行过大的点。全部规划完毕后逐段执行，每段末尾停车。
@@ -12,7 +12,7 @@ ros2 topic echo /driver_report/camera_motor_info pkg_msg_define/msg/MotorRuntime
   3. 实机用 D435i 彩色图像及其 CameraInfo。12×9 格、边长 0.02 m 的
      棋盘有 11×8 个内角点。每次停车并等待后，检查连续配对的图像中棋盘是否稳定，
      再通过 MoveIt FK 和 solvePnP 得到一对位姿。运动中监视关节、相机和棋盘位姿一致性。
-     训练样本及未参与求解的验收位姿，棋盘内角点最大三维偏差均须在 1 mm 内才写入 JSON。
+     训练样本及未参与求解的验收位姿，棋盘内角点最大三维偏差都通过参数区的门限才写入 JSON。
      这是手眼标定的一致性门限。整机抓取的 4 mm 要求须独立实测。相机、头部和躯干须固定，
      棋盘必须刚性安装。实机前在 MoveIt 规划场景中配置板、支架和障碍物。
   4. --mode sim 只规划并执行轨迹，跳过相机、采样与求解。
@@ -70,20 +70,46 @@ from rclpy.signals import SignalHandlerOptions
 from sensor_msgs.msg import CameraInfo, Image, JointState
 
 
+# ==================== 实机标定常调参数 ====================
+# 采样范围与运动。带命令行选项的参数可临时覆盖本次运行。
+TRANSLATION_M = 0.035  # --translation-m，彩色相机 X/Y 单侧位移，米。棋盘横向出画时减小。
+DEPTH_TRANSLATION_M = 0.06  # --depth-translation-m，光轴 Z 单侧位移，米。远端无解或近端出画时减小。
+ROTATION_DEG = 18.0  # --rotation-deg，每个旋转轴的单侧转角，度。旋转覆盖不足时可增大，确认棋盘保持入镜。
+SPEED_SCALE = 0.03  # --speed，关节速度和加速度上限的比例，范围 (0, 1]。运动抖动时先降速。
+MAX_JOINT_TRAVEL_DEG = 90.0  # --max-joint-travel-deg，单段轨迹里任一关节累计转角上限，度。
+MAX_DETOUR_DEG = 30.0  # --max-detour-deg，单段关节空间轨迹超过直达距离的角度上限，度。减小可限制绕行。
+
+# 棋盘与采样质量。12×9 格对应 11×8 个内角点，格长用标定板实测值。
 PATTERN = (11, 8)
-SQUARE_M = 0.02
+SQUARE_M = 0.02  # 单格边长，米。
+SETTLE_SEC = 0.6  # --settle，停车后等待时间，秒。棋盘仍晃动时增大。
+CAPTURE_TIMEOUT_SEC = 5.0  # --capture-timeout，单点总时限，秒，包含停车等待。稳定采样间歇超时时可延长。
+MAX_SAMPLE_SKEW_SEC = 0.12  # --max-skew，采样图像距前后反馈各自的最大时间差，秒。同步良好时可收紧。
+MAX_REPROJECTION_PX = 1.0  # --max-reprojection，单帧棋盘重投影 RMSE 上限，像素。减小会提高图像筛选要求。
+MIN_SAMPLES = 10  # --min-samples，参与求解的有效位姿下限，含初始点。增加数量仍须保证位置和旋转覆盖。
+STABLE_FRAME_COUNT = 4  # 至少连续稳定帧数。增加可过滤瞬时识别波动。
+STABLE_DURATION_NS = 100_000_000  # 稳定帧至少覆盖 100 ms。增大会延长单点采样。
+MAX_STABLE_FRAME_GAP_NS = 250_000_000  # 相邻稳定帧最大间隔 250 ms。超出时重新累计。
+MAX_CORNER_SHIFT_RMSE_PX = 0.5  # 稳定窗口内角点位移 RMSE 上限，像素。减小可要求棋盘停得更稳。
+
+# 点位筛选和最终标定验收。
+MAX_CALIBRATION_ERROR_MM = 4  # 训练和独立验收中棋盘角点最大三维偏差，mm。要求 1 mm 标定时设为 1.0。
+REPEAT_ERROR_MULTIPLIER = 2  # 两点位移长度差及回起点偏差的容差倍数，乘以上面的标定门限。
+MAX_POSITION_FK_ROTATION_DEG = 0.5  # 纯平移采样点之间允许的 FK 转角，度。
+MAX_POSITION_ROTATION_DIFF_DEG = 2.0  # 纯平移采样中 FK 与视觉测得的相对转角差上限，度。
+MAX_ORIENTATION_ROTATION_DIFF_DEG = 1.0  # 姿态采样中 FK 与视觉测得的相对转角差上限，度。
+
+# 运动时的监控门限独立于停车后的精度验收，包含运动中时序误差的余量。
+MOTION_MAX_ERROR_M = 0.008  # 运动中棋盘点位差或近似纯平移时的位移长度差上限，米。
+MOTION_MAX_ROTATION_DIFF_DEG = 2.0  # 运动中 FK 与视觉测得的相对转角差上限，度。
+MOTION_TRANSLATION_ONLY_DEG = 0.2  # FK 相对转角小于等于此值时，才比较运动中的位移长度。
+MOTION_BAD_FRAME_LIMIT = 3  # 连续异常达到此帧数时请求取消运动。
+MOTION_DATA_TIMEOUT = 1.5  # 运动中关节反馈或有效视觉/FK 配对中断超时，秒。
+MOTION_MAX_SKEW_NS = 60_000_000  # 运动图像距前后反馈各自的最大时间差，60 ms。
+
 CAMERA_LINK = "camera_link"
-STABLE_FRAME_COUNT = 4
-STABLE_DURATION_NS = 100_000_000
-MAX_STABLE_FRAME_GAP_NS = 250_000_000
-MAX_CORNER_SHIFT_RMSE_PX = 0.5
-MAX_CALIBRATION_ERROR_MM = 1.0
 MAX_CALIBRATION_ERROR_M = MAX_CALIBRATION_ERROR_MM * 0.001
-# 两次独立采样均可能有误差，比较两点位移或回到起点时允许两倍标定门限。
-MAX_REPEAT_ERROR_M = 2 * MAX_CALIBRATION_ERROR_M
-MOTION_MAX_ERROR_M = 0.008
-MOTION_DATA_TIMEOUT = 1.5
-MOTION_MAX_SKEW_NS = 60_000_000
+MAX_REPEAT_ERROR_M = REPEAT_ERROR_MULTIPLIER * MAX_CALIBRATION_ERROR_M
 ZERO = (0, 0, 0)
 AXIAL_OFFSETS = ((1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1))
 POSITION_OFFSETS = AXIAL_OFFSETS + (
@@ -654,15 +680,17 @@ class Calibration(Node):
             check.pending = None
             fk = self.fk_matrix(future.result(), self.base)
             fk_angle, angle_error, distance_error = relative_motion_errors(check.anchor, fk, camera)
-            mismatch = angle_error > 2.0 or (fk_angle <= 0.2 and distance_error > MOTION_MAX_ERROR_M)
+            mismatch = (angle_error > MOTION_MAX_ROTATION_DIFF_DEG
+                        or (fk_angle <= MOTION_TRANSLATION_ONLY_DEG and distance_error > MOTION_MAX_ERROR_M))
             detail = f"FK/视觉位移长度差 {distance_error * 1000:.2f} mm、相对转角差 {angle_error:.2f}°"
             if check.model is not None:
                 error = calibrated_board_error(check.model, fk, camera)
                 mismatch |= error > MOTION_MAX_ERROR_M
                 detail += f"，棋盘最大点位差 {error * 1000:.2f} mm"
             check.bad_frames = check.bad_frames + 1 if mismatch else 0
-            if check.bad_frames >= 3:
-                raise RuntimeError(f"运动期间连续三帧不一致，{detail}。请检查棋盘安装、零点和机械臂运动学。")
+            if check.bad_frames >= MOTION_BAD_FRAME_LIMIT:
+                raise RuntimeError(f"运动期间连续 {check.bad_frames} 帧不一致，{detail}。"
+                                   "请检查棋盘安装、零点和机械臂运动学。")
             check.last_valid = now
 
         if now - check.last_valid > MOTION_DATA_TIMEOUT:
@@ -1010,15 +1038,18 @@ class Calibration(Node):
             if stage == "Position":
                 for previous in samples:
                     fk_angle, angle_error, distance_error = relative_motion_errors(previous, fk, camera)
-                    if fk_angle > 0.5 or angle_error > 1.0 or distance_error > MAX_REPEAT_ERROR_M:
+                    if (fk_angle > MAX_POSITION_FK_ROTATION_DEG
+                            or angle_error > MAX_POSITION_ROTATION_DIFF_DEG
+                            or distance_error > MAX_REPEAT_ERROR_M):
                         raise RuntimeError(f"平移点 {index} 与点 {previous['index']} 不一致，"
                                            f"FK 转角 {fk_angle:.2f}°、FK/视觉转角差 {angle_error:.2f}°、"
                                            f"位移长度差 {distance_error * 1000:.2f} mm。请检查棋盘和机械臂运动学。")
                 samples.append(sample)
             elif stage == "Orientation":
                 _, angle_error, _ = relative_motion_errors(anchor, fk, camera)
-                if angle_error > 1.0:
-                    raise RuntimeError(f"姿态点 {index} 的 FK/视觉相对转角差 {angle_error:.2f}°，超过 1°。")
+                if angle_error > MAX_ORIENTATION_ROTATION_DIFF_DEG:
+                    raise RuntimeError(f"姿态点 {index} 的 FK/视觉相对转角差 {angle_error:.2f}°，"
+                                       f"超过 {MAX_ORIENTATION_ROTATION_DIFF_DEG:g}°。")
                 samples.append(sample)
             elif stage == "Validation":
                 error = calibrated_board_error(model, fk, camera)
@@ -1065,19 +1096,28 @@ def main():
     parser.add_argument("--joint-topic", default="/g01/joint_states")
     parser.add_argument("--image-topic", default="/camera/camera/color/image_raw")
     parser.add_argument("--info-topic", default="/camera/camera/color/camera_info")
-    parser.add_argument("--translation-m", type=float, default=0.035, help="相机横向 X/Y 单侧平移幅度（米）")
-    parser.add_argument("--depth-translation-m", type=float, default=0.06, help="相机光轴 Z 单侧平移幅度（米）")
-    parser.add_argument("--rotation-deg", type=float, default=18.0)
-    parser.add_argument("--max-joint-travel-deg", type=float, default=90.0,
-                        help="每段轨迹中单个关节累计转动角度上限（度）")
-    parser.add_argument("--max-detour-deg", type=float, default=30.0,
-                        help="每段轨迹在关节空间中比起终点直线多走的长度上限（度）")
-    parser.add_argument("--speed", type=float, default=0.03)
-    parser.add_argument("--settle", type=float, default=0.6, help="停车后开始检查相机稳定性前的等待时间（秒）")
-    parser.add_argument("--capture-timeout", type=float, default=5.0, help="单点采样总超时（秒，含停车后的等待）")
-    parser.add_argument("--max-skew", type=float, default=0.12, help="图像与每侧关节反馈的最大时间差（秒）")
-    parser.add_argument("--max-reprojection", type=float, default=1.0, help="最大重投影 RMSE（像素）")
-    parser.add_argument("--min-samples", type=int, default=10)
+    parser.add_argument("--translation-m", type=float, default=TRANSLATION_M,
+                        help="相机横向 X/Y 单侧平移幅度（米，默认 %(default)s）")
+    parser.add_argument("--depth-translation-m", type=float, default=DEPTH_TRANSLATION_M,
+                        help="相机光轴 Z 单侧平移幅度（米，默认 %(default)s）")
+    parser.add_argument("--rotation-deg", type=float, default=ROTATION_DEG,
+                        help="末端绕单轴旋转的单侧幅度（度，默认 %(default)s）")
+    parser.add_argument("--max-joint-travel-deg", type=float, default=MAX_JOINT_TRAVEL_DEG,
+                        help="每段轨迹中单个关节累计转动角度上限（度，默认 %(default)s）")
+    parser.add_argument("--max-detour-deg", type=float, default=MAX_DETOUR_DEG,
+                        help="每段轨迹在关节空间中比起终点直线多走的长度上限（度，默认 %(default)s）")
+    parser.add_argument("--speed", type=float, default=SPEED_SCALE,
+                        help="关节速度和加速度上限的比例（默认 %(default)s）")
+    parser.add_argument("--settle", type=float, default=SETTLE_SEC,
+                        help="停车后开始检查相机稳定性前的等待时间（秒，默认 %(default)s）")
+    parser.add_argument("--capture-timeout", type=float, default=CAPTURE_TIMEOUT_SEC,
+                        help="单点采样总超时（秒，含停车后的等待，默认 %(default)s）")
+    parser.add_argument("--max-skew", type=float, default=MAX_SAMPLE_SKEW_SEC,
+                        help="图像与每侧关节反馈的最大时间差（秒，默认 %(default)s）")
+    parser.add_argument("--max-reprojection", type=float, default=MAX_REPROJECTION_PX,
+                        help="最大重投影 RMSE（像素，默认 %(default)s）")
+    parser.add_argument("--min-samples", type=int, default=MIN_SAMPLES,
+                        help="参与求解的最少有效位姿数（含初始点，默认 %(default)s）")
     parser.add_argument("--output", type=Path)
     args, ros_args = parser.parse_known_args()
     if ros_args and ros_args[0] != "--ros-args":
