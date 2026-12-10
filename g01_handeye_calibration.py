@@ -73,8 +73,8 @@ from sensor_msgs.msg import CameraInfo, Image, JointState
 # ==================== 实机标定常调参数 ====================
 # 采样范围与运动。带命令行选项的参数可临时覆盖本次运行。
 TRANSLATION_M = 0.035  # --translation-m，彩色相机 X/Y 单侧位移，米。棋盘横向出画时减小。
-DEPTH_TRANSLATION_M = 0.06  # --depth-translation-m，光轴 Z 单侧位移，米。远端无解或近端出画时减小。
-ROTATION_DEG = 18.0  # --rotation-deg，每个旋转轴的单侧转角，度。旋转覆盖不足时可增大，确认棋盘保持入镜。
+DEPTH_TRANSLATION_M = 0.07  # --depth-translation-m，光轴 Z 单侧位移，米。远端无解或近端出画时减小。
+ROTATION_DEG = 20.0  # --rotation-deg，每个旋转轴的单侧转角，度。旋转覆盖不足时可增大，确认棋盘保持入镜。
 SPEED_SCALE = 0.03  # --speed，关节速度和加速度上限的比例，范围 (0, 1]。运动抖动时先降速。
 MAX_JOINT_TRAVEL_DEG = 90.0  # --max-joint-travel-deg，单段轨迹里任一关节累计转角上限，度。
 MAX_DETOUR_DEG = 30.0  # --max-detour-deg，单段关节空间轨迹超过直达距离的角度上限，度。减小可限制绕行。
