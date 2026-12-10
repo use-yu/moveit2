@@ -513,5 +513,29 @@
     <origin xyz="-0.1135 ${-0.066 if prefix == 'r_' else 0.066} 0.1265" rpy="3.1416 0 1.5708" />
   </joint>
 
+  <link name="${prefix}ban">
+    <!-- 1. 外观：决定你在 RViz 里看到的样子 -->
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry>
+        <box size="0.3 0.25 0.005"/>   <!-- 长(x) 宽(y) 高(z)，单位：米 -->
+      </geometry>
+    </visual>
+
+    <!-- 2. 碰撞：决定物理引擎/避障算法如何感知它 -->
+    <collision>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry>
+        <box size="0.3 0.25 0.005"/>
+      </geometry>
+    </collision>
+
+  </link>
+  <joint name="${prefix}ban_to_${link_prefix}6" type="fixed">
+    <parent link="${link_prefix}6" />
+    <child link="${prefix}ban" />
+    <origin xyz="0 -0.03 0.0" rpy="0 0 0" />
+  </joint>
+
   </xacro:macro>
 </robot>

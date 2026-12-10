@@ -43,7 +43,7 @@ Visualization Manager:
       Plane Cell Count: 10
       Reference Frame: <Fixed Frame>
       Value: true
-    - Acceleration_Scaling_Factor: 0.5
+    - Acceleration_Scaling_Factor: 0.30000000000000004
       Class: moveit_rviz_plugin/MotionPlanning
       Enabled: true
       Move Group Namespace: ""
@@ -172,6 +172,11 @@ Visualization Manager:
             Alpha: 1
             Show Axes: false
             Show Trail: false
+          l_ban:
+            Alpha: 1
+            Show Axes: false
+            Show Trail: false
+            Value: true
           l_base_link:
             Alpha: 1
             Show Axes: false
@@ -199,6 +204,11 @@ Visualization Manager:
             Alpha: 1
             Show Axes: false
             Show Trail: false
+          r_ban:
+            Alpha: 1
+            Show Axes: false
+            Show Trail: false
+            Value: true
           r_base_link:
             Alpha: 1
             Show Axes: false
@@ -240,7 +250,7 @@ Visualization Manager:
         Interactive Marker Size: 0.30000001192092896
         Joint Violation Color: 255; 0; 255
         Planning Group: right_arm
-        Query Goal State: false
+        Query Goal State: true
         Query Start State: false
         Show Workspace: false
         Start State Alpha: 1
@@ -360,6 +370,11 @@ Visualization Manager:
             Alpha: 1
             Show Axes: false
             Show Trail: false
+          l_ban:
+            Alpha: 1
+            Show Axes: false
+            Show Trail: false
+            Value: true
           l_base_link:
             Alpha: 1
             Show Axes: false
@@ -387,6 +402,11 @@ Visualization Manager:
             Alpha: 1
             Show Axes: false
             Show Trail: false
+          r_ban:
+            Alpha: 1
+            Show Axes: false
+            Show Trail: false
+            Value: true
           r_base_link:
             Alpha: 1
             Show Axes: false
@@ -408,7 +428,7 @@ Visualization Manager:
         Show Robot Collision: false
         Show Robot Visual: false
       Value: true
-      Velocity_Scaling_Factor: 0.5
+      Velocity_Scaling_Factor: 0.30000000000000004
     - Alpha: 1
       Class: rviz_default_plugins/RobotModel
       Collision Enabled: true
@@ -525,6 +545,11 @@ Visualization Manager:
           Alpha: 1
           Show Axes: false
           Show Trail: false
+        l_ban:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+          Value: true
         l_base_link:
           Alpha: 1
           Show Axes: false
@@ -552,6 +577,11 @@ Visualization Manager:
           Alpha: 1
           Show Axes: false
           Show Trail: false
+        r_ban:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+          Value: true
         r_base_link:
           Alpha: 1
           Show Axes: false
@@ -622,6 +652,8 @@ Visualization Manager:
           Value: true
         l_acc:
           Value: true
+        l_ban:
+          Value: true
         l_base_link:
           Value: false
         l_box:
@@ -633,6 +665,8 @@ Visualization Manager:
         r_JZ:
           Value: true
         r_acc:
+          Value: true
+        r_ban:
           Value: true
         r_base_link:
           Value: false
@@ -669,6 +703,8 @@ Visualization Manager:
                                       {}
                                     l_box:
                                       {}
+                                  l_ban:
+                                    {}
                                   l_tool:
                                     {}
                     r_base_link:
@@ -683,6 +719,8 @@ Visualization Manager:
                                       {}
                                     r_box:
                                       {}
+                                  r_ban:
+                                    {}
                                   r_tool:
                                     {}
       Update Interval: 0
@@ -730,25 +768,25 @@ Visualization Manager:
   Views:
     Current:
       Class: rviz_default_plugins/Orbit
-      Distance: 3.453923463821411
+      Distance: 2.420473575592041
       Enable Stereo Rendering:
         Stereo Eye Separation: 0.05999999865889549
         Stereo Focal Distance: 1
         Swap Stereo Eyes: false
         Value: false
       Focal Point:
-        X: -0.07206732779741287
-        Y: 0.2677558660507202
-        Z: 1.2123546600341797
+        X: 0.6125144362449646
+        Y: 0.32533159852027893
+        Z: 0.9802782535552979
       Focal Shape Fixed Size: false
       Focal Shape Size: 0.05000000074505806
       Invert Z Axis: false
       Name: Current View
       Near Clip Distance: 0.009999999776482582
-      Pitch: -0.13520245254039764
+      Pitch: 0.18479743599891663
       Target Frame: world
       Value: Orbit (rviz_default_plugins)
-      Yaw: 6.150483131408691
+      Yaw: 4.855484485626221
     Saved: ~
 Window Geometry:
   Displays:

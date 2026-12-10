@@ -268,4 +268,8 @@
     <disable_collisions link1="YB" link2="head" reason="Adjacent"/>
     <disable_collisions link1="r_JZ" link2="R6" reason="Adjacent"/>
     <disable_collisions link1="l_JZ" link2="L6" reason="Adjacent"/>
+    <disable_collisions link1="l_JZ" link2="l_ban" reason="Adjacent"/>
+    <disable_collisions link1="r_JZ" link2="r_ban" reason="Adjacent"/>
+    <disable_collisions link1="L6" link2="l_ban" reason="Adjacent"/>
+    <disable_collisions link1="R6" link2="r_ban" reason="Adjacent"/>
 </robot>
