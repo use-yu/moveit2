@@ -32,7 +32,7 @@ from std_msgs.msg import Float64MultiArray
 
 from box import (
     ARM_JOINTS, BODY_JOINTS, CAMERA_FRAME, HEAD_JOINT, HEAD_LINK, JOINT_STATES_TOPIC,
-    MARKER_SAMPLE_COUNT, load_extrinsics, make_pose, pose_matrix, robot_state,
+    MARKER_SAMPLE_COUNT, make_pose, pose_matrix, robot_state,
 )
 
 
@@ -40,10 +40,24 @@ WORLD_FRAME = "world"
 MARKER_TOPIC = "/aruco_poses"
 TABLE_ID = "g01_accuracy_test_table"
 TABLE_SIZE = (2.0, 0.7, 0.01)
-TARGET_HEIGHT_M = 0.01
+TARGET_HEIGHT_M = 0.002
 JOINT_TOLERANCE = 0.0001  # rad
 PLAN_TIME = 10.0
 MOTION_SCALE = 0.10
+
+# 相机光学坐标系相对于各臂基座的外参，依次为 XYZ (m)、四元数 XYZW、标定头部角度 (rad)。
+HAND_EYE_CALIBRATION = {
+    "left": (
+        (0.15914582694075466, -0.1334127518137527, -0.14865413350383327),
+        (-0.25163152983625203, 0.6582885297456095, 0.2707091940805646, 0.6557852674754766),
+        0.7499717473983765,
+    ),
+    "right": (
+        (-0.16101674396550217, -0.15530841257426042, -0.20485005848815985),
+        (0.269523726, 0.658659289, 0.253011720, -0.655370103),
+        0.749971866607666,
+    ),
+}
 
 
 def upward_marker_normal(marker, up_in_arm_base):
@@ -286,12 +300,15 @@ class AccuracyTest(Node):
                 raise RuntimeError(f"MoveIt 服务 {client.srv_name} 不可用。")
         if not self.executor_client.wait_for_server(timeout_sec=5.0):
             raise RuntimeError("MoveIt /execute_trajectory 不可用。")
-        base_from_camera, angle = load_extrinsics(self.args.arm, self.arm_base)
+        translation, quaternion, calibrated_angle = HAND_EYE_CALIBRATION[self.args.arm]
+        base_from_camera = np.eye(4)
+        base_from_camera[:3, :3] = Rotation.from_quat(quaternion).as_matrix()
+        base_from_camera[:3, 3] = translation
         self.get_logger().info(f"等待 {MARKER_TOPIC} 中的标签 {self.args.marker_id}。")
         camera_from_marker = self.read_marker()
         joints = self.read_joints()
         self.forward_poses(joints, self.acc)
-        marker, world_from_base = self.marker_in_arm_base(camera_from_marker, joints, base_from_camera, angle)
+        marker, world_from_base = self.marker_in_arm_base(camera_from_marker, joints, base_from_camera, calibrated_angle)
         normal = upward_marker_normal(marker, world_from_base[2, :3])
         self.add_table(marker, normal)
         target = marker.copy()
