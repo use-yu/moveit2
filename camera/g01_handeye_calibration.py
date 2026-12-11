@@ -47,6 +47,7 @@ python3 g01_handeye_calibration.py --arm right --mode real --start-camera --prev
 
 import argparse
 from collections import Counter, deque
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 import json
 import math
@@ -328,7 +329,7 @@ class ChessboardCamera:
             node.create_subscription(CameraInfo, args.info_topic, self.on_info, qos_profile_sensor_data)
             node.create_subscription(Image, args.image_topic, self.on_image, qos_profile_sensor_data)
 
-    def open_usb(self, *, width=640, height=480, fps=30):
+    def open_usb(self, *, width=1920, height=1080, fps=15):
         try:
             import pyrealsense2 as rs
         except ImportError as error:
@@ -347,7 +348,8 @@ class ChessboardCamera:
         if sensor.supports(rs.option.global_time_enabled):
             sensor.set_option(rs.option.global_time_enabled, 1)
 
-        intr = profile.get_stream(rs.stream.color).as_video_stream_profile().get_intrinsics()
+        stream = profile.get_stream(rs.stream.color).as_video_stream_profile()
+        intr = stream.get_intrinsics()
         coeffs = list(intr.coeffs)
         if intr.model == rs.distortion.none:
             coeffs = [0.0] * 5
@@ -361,6 +363,7 @@ class ChessboardCamera:
             k=[intr.fx, 0.0, intr.ppx, 0.0, intr.fy, intr.ppy, 0.0, 0.0, 1.0], d=coeffs,
         )
         self.info.header.frame_id = "camera_color_optical_frame"
+        return stream.fps()
 
     def poll_usb(self):
         if self.pipeline is None:
@@ -490,12 +493,21 @@ class Calibration(Node):
         self.preview_confirmed = False
         self.preview_stage = "Waiting for calibration board"
         self.motion_check = None
+        self.vision_worker = ThreadPoolExecutor(max_workers=1)
 
     def on_joints(self, msg):
         joints = dict(zip(msg.name, msg.position))
         if all(name in joints and math.isfinite(joints[name]) for name in self.required):
             self.history.append((time.monotonic(), stamp_ns(msg.header.stamp),
                                  {name: joints[name] for name in self.required}))
+
+    def detect_frame(self, image, info, rejected):
+        # 高分辨率角点检测期间继续取图和接收关节反馈。
+        future = self.vision_worker.submit(self.camera.detect, image, info, rejected)
+        while not future.done() and rclpy.ok():
+            self.camera.poll_usb()
+            rclpy.spin_once(self, timeout_sec=0.01)
+        return future.result()
 
     def await_future(self, future, timeout, operation):
         if self.wait_until(lambda: future if future.done() else None, timeout) is None:
@@ -752,7 +764,7 @@ class Calibration(Node):
             return
 
         # 运动中按图像时间插值关节状态，避免用最新反馈代替曝光时的位姿。
-        for image in reversed(self.camera.images):
+        for image in reversed(tuple(self.camera.images)):
             stamp = stamp_ns(image.header.stamp)
             if stamp <= check.last_image_ns:
                 break
@@ -764,7 +776,7 @@ class Calibration(Node):
                 raise RuntimeError("运动期间相机光学坐标系发生变化。")
             check.last_image_ns = stamp
             check.next_check = now + 0.12
-            detection = self.camera.detect(image, self.camera.info, Counter())
+            detection = self.detect_frame(image, self.camera.info, Counter())
             if detection is not None and detection[1] <= self.args.max_reprojection:
                 alpha = (stamp - before[1]) / (after[1] - before[1]) if after[1] > before[1] else 0.0
                 joints = {name: before[2][name] + alpha * (after[2][name] - before[2][name])
@@ -779,18 +791,21 @@ class Calibration(Node):
         seen = 0
         best_rmse = None
         best_skew = None
+        longest_gap = 0
         paired = 0
         rejected = Counter()
         stable_frames = []
 
-        def synchronized_frame():
+        def synchronized_frames():
             nonlocal best_skew
             info = self.camera.info
             if info is None or not self.history:
                 return None
-            for image in reversed(self.camera.images):
+            pairs = []
+            cutoff = max(seen, after)
+            for image in self.camera.images:
                 stamp = stamp_ns(image.header.stamp)
-                if stamp <= max(seen, after) or stamp > self.history[-1][1]:
+                if stamp <= cutoff or stamp > self.history[-1][1]:
                     continue
                 before = next((item for item in reversed(self.history)
                                if after <= item[1] <= stamp), None)
@@ -799,16 +814,21 @@ class Calibration(Node):
                     skew = max(stamp - before[1], later[1] - stamp)
                     best_skew = skew if best_skew is None else min(best_skew, skew)
                     if skew <= max_skew:
-                        return image, info, before, later
-            return None
+                        pairs.append((image, info, before, later))
+                        cutoff = stamp
+            return pairs or None
 
         deadline = time.monotonic() + self.args.capture_timeout
+        pending = deque()
         while time.monotonic() < deadline:
-            pair = self.wait_until(synchronized_frame, deadline - time.monotonic())
-            if pair is None:
-                break
+            if not pending:
+                batch = self.wait_until(synchronized_frames, deadline - time.monotonic())
+                if batch is None:
+                    break
+                # 持有已配对的帧，避免逐帧解算时被相机缓冲区中的新帧覆盖。
+                pending.extend(batch)
             paired += 1
-            image, info, before, later = pair
+            image, info, before, later = pending.popleft()
             seen = stamp_ns(image.header.stamp)
             for frame in (before, later):
                 self.require_close(frame[2], reference, self.fixed, 0.005, "头部、躯干或另一条臂发生移动")
@@ -818,7 +838,7 @@ class Calibration(Node):
                 continue
             nearest = min((before, later), key=lambda item: abs(item[1] - seen))
             self.require_close(nearest[2], expected, self.arm, 0.025, "末端未到达轨迹终点")
-            detection = self.camera.detect(image, info, rejected)
+            detection = self.detect_frame(image, info, rejected)
             if detection is None:
                 stable_frames.clear()
                 continue
@@ -830,6 +850,7 @@ class Calibration(Node):
                 continue
 
             if stable_frames and seen - stable_frames[-1][0] > MAX_STABLE_FRAME_GAP_NS:
+                longest_gap = max(longest_gap, seen - stable_frames[-1][0])
                 rejected["稳定检查帧间隔过长"] += 1
                 stable_frames.clear()
             # 与整个窗口比较，避免棋盘缓慢漂移却逐帧通过检查。
@@ -850,6 +871,8 @@ class Calibration(Node):
 
         if paired:
             details = [f"已配对 {paired} 帧", *(f"{reason} {count} 帧" for reason, count in rejected.items())]
+            if longest_gap:
+                details.append(f"最长帧间隔 {longest_gap / 1e6:.1f} ms（上限 {MAX_STABLE_FRAME_GAP_NS / 1e6:g} ms）")
             if best_rmse is not None:
                 details.append(f"最佳重投影误差 {best_rmse:.2f} px（上限 {self.args.max_reprojection:g} px）")
             summary = "，".join(details)
@@ -921,7 +944,7 @@ class Calibration(Node):
             color = (0, 180, 255)
             info = self.camera.info
             if info is not None:
-                detection = self.camera.detect(image, info, Counter())
+                detection = self.detect_frame(image, info, Counter())
                 status = "Board not found"
                 if detection is not None:
                     _, rmse, corners = detection
@@ -1051,8 +1074,9 @@ class Calibration(Node):
         if self.args.start_camera:
             if self.get_parameter("use_sim_time").value:
                 raise RuntimeError("USB 相机的时间戳需要 ROS 使用系统时钟，请关闭 use_sim_time。")
-            self.camera.open_usb()
-            self.get_logger().info("RealSense USB 彩色流已就绪（640×480，30 FPS）。")
+            fps = self.camera.open_usb()
+            info = self.camera.info
+            self.get_logger().info(f"RealSense USB 彩色流已就绪（{info.width}×{info.height}，{fps} FPS）。")
         if self.camera is not None:
             if self.wait_until(lambda: self.camera.images[-1] if self.camera.images else None,
                                self.args.capture_timeout) is None:
@@ -1234,8 +1258,10 @@ def main():
         return 1
     finally:
         try:
-            if node is not None and node.camera is not None:
-                node.camera.close()
+            if node is not None:
+                node.vision_worker.shutdown()
+                if node.camera is not None:
+                    node.camera.close()
         finally:
             if node is not None:
                 if node.preview_window is not None:
