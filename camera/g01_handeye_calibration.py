@@ -144,7 +144,8 @@ class MotionCheck:
     reference: dict
     anchor: dict
     model: dict | None
-    last_valid: float = field(default_factory=time.monotonic)
+    allow_bad_images: bool = False
+    last_observation: float = field(default_factory=time.monotonic)
     last_image_ns: int = 0
     next_check: float = 0.0
     pending: object = None
@@ -244,6 +245,33 @@ def validation_errors(model, fk, camera):
     }
 
 
+def handeye_result(name, transform, board_in_ee, fk, camera, samples):
+    boards = np.linalg.inv(fk) @ transform @ camera
+    trans_errors = np.linalg.norm(boards[:, :3, 3] - board_in_ee[:3, 3], axis=1)
+    angle_errors = (Rotation.from_matrix(board_in_ee[:3, :3]).inv() * Rotation.from_matrix(boards[:, :3, :3])).magnitude()
+    board_errors = [board_point_error(f @ board_in_ee, transform @ c) for f, c in zip(fk, camera)]
+    trans_worst, rotation_worst, board_worst = (int(np.argmax(errors))
+                                               for errors in (trans_errors, angle_errors, board_errors))
+    rmse_m = float(np.sqrt(np.mean(trans_errors**2)))
+    rmse_rad = float(np.sqrt(np.mean(angle_errors**2)))
+    # 用棋盘对角线将角度误差转换为同量纲的长度，比较手眼算法。
+    score = math.hypot(rmse_m, math.hypot(12, 9) * SQUARE_M * rmse_rad)
+    return {
+        "method": name, "T_base_camera": transform.tolist(), "T_ee_board": board_in_ee.tolist(),
+        "translation_m": transform[:3, 3].tolist(),
+        "quaternion_xyzw": Rotation.from_matrix(transform[:3, :3]).as_quat().tolist(),
+        "board_translation_rmse_mm": 1000 * rmse_m,
+        "board_rotation_rmse_deg": math.degrees(rmse_rad),
+        "board_translation_max_mm": 1000 * float(trans_errors[trans_worst]),
+        "board_translation_max_sample_index": samples[trans_worst].get("index", trans_worst),
+        "board_rotation_max_deg": math.degrees(angle_errors[rotation_worst]),
+        "board_rotation_max_sample_index": samples[rotation_worst].get("index", rotation_worst),
+        "max_board_point_error_mm": 1000 * board_errors[board_worst],
+        "max_board_point_error_sample_index": samples[board_worst].get("index", board_worst),
+        "score_m": score,
+    }
+
+
 def solve_handeye(samples, cv):
     fk = np.asarray([sample["T_base_ee"] for sample in samples])
     camera = np.asarray([sample["T_camera_board"] for sample in samples])
@@ -278,29 +306,7 @@ def solve_handeye(samples, cv):
         board_in_ee[:3, 3] = positions.mean(axis=0)
         mean_rotation = rotations.mean()
         board_in_ee[:3, :3] = mean_rotation.as_matrix()
-        trans_errors = np.linalg.norm(positions - board_in_ee[:3, 3], axis=1)
-        angle_errors = (mean_rotation.inv() * rotations).magnitude()
-        board_errors = [board_point_error(f @ board_in_ee, transform @ c) for f, c in zip(fk, camera)]
-        trans_worst, rotation_worst, board_worst = (int(np.argmax(errors))
-                                                   for errors in (trans_errors, angle_errors, board_errors))
-        rmse_m = float(np.sqrt(np.mean(trans_errors**2)))
-        rmse_rad = float(np.sqrt(np.mean(angle_errors**2)))
-        # 用棋盘对角线将角度误差转换为同量纲的长度，比较四种算法。
-        score = math.hypot(rmse_m, math.hypot(12, 9) * SQUARE_M * rmse_rad)
-        results.append({
-            "method": name, "T_base_camera": transform.tolist(), "T_ee_board": board_in_ee.tolist(),
-            "translation_m": translation.ravel().tolist(),
-            "quaternion_xyzw": Rotation.from_matrix(rotation).as_quat().tolist(),
-            "board_translation_rmse_mm": 1000 * rmse_m,
-            "board_rotation_rmse_deg": math.degrees(rmse_rad),
-            "board_translation_max_mm": 1000 * float(trans_errors[trans_worst]),
-            "board_translation_max_sample_index": samples[trans_worst].get("index", trans_worst),
-            "board_rotation_max_deg": math.degrees(angle_errors[rotation_worst]),
-            "board_rotation_max_sample_index": samples[rotation_worst].get("index", rotation_worst),
-            "max_board_point_error_mm": 1000 * board_errors[board_worst],
-            "max_board_point_error_sample_index": samples[board_worst].get("index", board_worst),
-            "score_m": score,
-        })
+        results.append(handeye_result(name, transform, board_in_ee, fk, camera, samples))
     if not results:
         raise RuntimeError("四种手眼算法都未得到有效解。")
     results.sort(key=lambda result: result["score_m"])
@@ -463,6 +469,10 @@ class ChessboardCamera:
 
 
 class RosResponseTimeout(RuntimeError):
+    pass
+
+
+class SampleImageQualityError(RuntimeError):
     pass
 
 
@@ -756,9 +766,9 @@ class Calibration(Node):
             if check.bad_frames >= MOTION_BAD_FRAME_LIMIT:
                 raise RuntimeError(f"运动期间连续 {check.bad_frames} 帧不一致，{detail}。"
                                    "请检查棋盘安装、零点和机械臂运动学。")
-            check.last_valid = now
+            check.last_observation = now
 
-        if now - check.last_valid > MOTION_DATA_TIMEOUT:
+        if now - check.last_observation > MOTION_DATA_TIMEOUT:
             raise RuntimeError("运动期间未收到可与关节反馈配对的有效棋盘位姿或 FK。")
         if check.pending is not None or now < check.next_check or self.camera.info is None:
             return
@@ -783,6 +793,9 @@ class Calibration(Node):
                           for name in self.required}
                 future = self.fk_client.call_async(self.fk_request(joints, self.base))
                 check.pending = (future, detection[0])
+            elif check.allow_bad_images:
+                # 训练途中棋盘可能出画。仍要求新图像、同步关节反馈和有效轨迹执行。
+                check.last_observation = now
             break
 
     def collect(self, index, reference, expected):
@@ -894,7 +907,9 @@ class Calibration(Node):
                        f"最新关节时间减节点时间 {(joint_stamp - now) / 1e6:.1f} ms")
             if best_skew is not None:
                 summary += f"，最接近的前后关节反馈最大时间差 {best_skew / 1e6:.1f} ms"
-        raise RuntimeError(f"点 {index} 在 {self.args.capture_timeout:g} 秒内未获得稳定的相机数据。"
+        image_rejections = (rejected.keys() - {"采样时机械臂仍在移动", "稳定检查帧间隔过长"})
+        error_type = SampleImageQualityError if image_rejections and not rejected["采样时机械臂仍在移动"] else RuntimeError
+        raise error_type(f"点 {index} 在 {self.args.capture_timeout:g} 秒内未获得稳定的相机数据。"
                            f"需连续至少 {STABLE_FRAME_COUNT} 帧且覆盖 {STABLE_DURATION_NS / 1e6:g} ms，"
                            f"帧间角点位移 RMSE 不超过 {MAX_CORNER_SHIFT_RMSE_PX:g} px。{summary}。")
 
@@ -966,6 +981,16 @@ class Calibration(Node):
         if key in (10, 13):
             self.preview_confirmed = True
 
+    def candidate_pose(self, initial, world_from_camera, offset, angles):
+        translation_scale = np.array([self.args.translation_m, self.args.translation_m,
+                                      self.args.depth_translation_m])
+        target = initial.copy()
+        target[:3, 3] += world_from_camera[:3, :3] @ (translation_scale * offset)
+        target[:3, :3] = initial[:3, :3] @ Rotation.from_euler(
+            "xyz", math.radians(self.args.rotation_deg) * np.asarray(angles)
+        ).as_matrix()
+        return target_pose("world", target)
+
     def plan_calibration(self, reference, initial, world_from_camera):
         candidates = (
             [("Position", offset, ZERO) for offset in POSITION_OFFSETS]
@@ -976,24 +1001,15 @@ class Calibration(Node):
         )
         segments = []
         seed = reference.copy()
-        rotation_scale = math.radians(self.args.rotation_deg)
         translation_scale = np.array([self.args.translation_m, self.args.translation_m,
                                       self.args.depth_translation_m])
         self.preview_stage = "Planning calibration trajectories"
-
-        def candidate_pose(offset, angles):
-            target = initial.copy()
-            target[:3, 3] += world_from_camera[:3, :3] @ (translation_scale * offset)
-            target[:3, :3] = initial[:3, :3] @ Rotation.from_euler(
-                "xyz", rotation_scale * np.asarray(angles)
-            ).as_matrix()
-            return target_pose("world", target)
 
         for index, (stage, offset, angles) in enumerate(candidates, 1):
             if offset is None:
                 trajectory, code = self.plan_joint_target(seed, reference, index)
             else:
-                nominal_pose = candidate_pose(offset, angles)
+                nominal_pose = self.candidate_pose(initial, world_from_camera, offset, angles)
                 trajectory, code = self.plan(seed, nominal_pose, index, reference)
                 if trajectory is None and stage == "Validation" and abs(offset[2]) == 1:
                     depth_mm = offset[2] * self.args.depth_translation_m * 1000
@@ -1002,7 +1018,8 @@ class Calibration(Node):
                                     if (x, y) != offset[:2]]
                     alternatives += [(offset, tilt) for tilt in VALIDATION_TILT_ALTERNATIVES]
                     for alternative, tilt in alternatives:
-                        trajectory, _ = self.plan(seed, candidate_pose(alternative, tilt), index, reference)
+                        pose = self.candidate_pose(initial, world_from_camera, alternative, tilt)
+                        trajectory, _ = self.plan(seed, pose, index, reference)
                         if trajectory is not None:
                             x, y, z = translation_scale * alternative * 1000
                             rpy = self.args.rotation_deg * np.asarray(tilt)
@@ -1039,7 +1056,7 @@ class Calibration(Node):
             raise RuntimeError(f"只规划到 {planned['Validation']}/{len(VALIDATION_OFFSETS)} 个独立验收点。")
         return segments
 
-    def execute_checkpoint(self, index, stage, trajectory, reference, anchor, model):
+    def execute_checkpoint(self, index, stage, trajectory, reference, anchor, model, *, sample_board=True):
         self.preview_stage = f"{stage} {index} - moving"
         actual = self.current()
         self.require_close(actual, reference, self.fixed, 0.005, "固定关节发生移动")
@@ -1049,15 +1066,15 @@ class Calibration(Node):
             self.require_close(actual, dict(zip(jt.joint_names, jt.points[0].positions)),
                                self.arm, 0.025, "实测关节偏离下一段轨迹起点")
             duration = stamp_ns(jt.points[-1].time_from_start) / 1e9
-            check = MotionCheck(reference, anchor, model) if anchor is not None else None
+            check = MotionCheck(reference, anchor, model, allow_bad_images=stage in ("Position", "Orientation")) if anchor is not None else None
             result = self.action(self.execute_client, ExecuteTrajectory.Goal(trajectory=trajectory),
                                  duration * 2 + 15, f"候选点 {index} 的轨迹执行", check)
             code = result.result.error_code.val
             if result.status != GoalStatus.STATUS_SUCCEEDED or code != MoveItErrorCodes.SUCCESS:
                 raise RuntimeError(f"第 {index} 段执行失败，MoveIt 错误码 {code}。")
             expected = dict(zip(jt.joint_names, jt.points[-1].positions))
-        if self.camera is None:
-            self.require_close(self.current(), expected, self.arm, 0.025, "仿真未到达轨迹终点")
+        if self.camera is None or not sample_board:
+            self.require_close(self.current(), expected, self.arm, 0.025, "未到达轨迹终点")
             return None
         self.preview_stage = f"{stage} {index} - settling / sampling"
         sample = self.collect(index, reference, expected)
@@ -1067,6 +1084,38 @@ class Calibration(Node):
         self.get_logger().info(f"点 {index} 采样完成，棋盘原点相机 Z {z_mm:.1f} mm，"
                                f"重投影误差 {sample['reprojection_rmse_px']:.2f} px。")
         return sample
+
+    def replace_training_sample(self, index, stage, trajectory, reference, anchor, initial, world_from_camera):
+        if stage == "Position":
+            offset, angles = POSITION_OFFSETS[index - 1], ZERO
+        else:
+            offset, angles = ZERO, ORIENTATION_OFFSETS[index - len(POSITION_OFFSETS) - 2]
+        jt = trajectory.joint_trajectory
+        original_endpoint = {**reference, **dict(zip(jt.joint_names, jt.points[-1].positions))}
+        for scale in (0.75, 0.5):
+            actual = self.current()
+            self.require_close(actual, reference, self.fixed, 0.005, "固定关节发生移动")
+            pose = self.candidate_pose(initial, world_from_camera, np.asarray(offset) * scale,
+                                       np.asarray(angles) * scale)
+            outbound, _ = self.plan(actual, pose, index, reference)
+            if outbound is None:
+                continue
+            jt = outbound.joint_trajectory
+            endpoint = {**actual, **dict(zip(jt.joint_names, jt.points[-1].positions))}
+            inbound, _ = self.plan_joint_target(endpoint, original_endpoint, index)
+            if inbound is None:
+                continue
+            self.get_logger().info(f"点 {index} 尝试原幅度 {scale:.0%} 的替代位姿。")
+            try:
+                sample = self.execute_checkpoint(index, stage, outbound, reference, anchor, None)
+            except SampleImageQualityError as error:
+                self.get_logger().warning(str(error))
+                sample = None
+            self.execute_checkpoint(index, stage, inbound, reference, anchor, None, sample_board=False)
+            if sample is not None:
+                return sample
+        self.get_logger().warning(f"点 {index} 没有合格的替代样本，继续下一点。")
+        return None
 
     def run(self):
         if self.camera is not None and not self.args.no_preview:
@@ -1102,11 +1151,25 @@ class Calibration(Node):
         samples = [anchor] if anchor is not None else []
         checks, validation = [], []
         calibration = None
+        position_directions = []
+        orientation_count = 0
         for index, stage, trajectory in segments:
             if stage == "Validation" and calibration is None and anchor is not None:
+                if len(samples) < self.args.min_samples or len(position_directions) < 6 or orientation_count < 3:
+                    raise RuntimeError(f"筛选后有效训练点不足，共 {len(samples)} 点，"
+                                       f"其中平移 {len(position_directions)} 点、姿态 {orientation_count} 点。")
+                if np.linalg.matrix_rank(position_directions) < 3:
+                    raise RuntimeError("筛选后平移样本未充分覆盖三个独立方向。")
                 calibration = solve_handeye(samples, self.camera.cv)
             model = calibration["best"] if calibration is not None else None
-            sample = self.execute_checkpoint(index, stage, trajectory, reference, anchor, model)
+            try:
+                sample = self.execute_checkpoint(index, stage, trajectory, reference, anchor, model)
+            except SampleImageQualityError as error:
+                if stage not in ("Position", "Orientation"):
+                    raise
+                self.get_logger().warning(f"跳过原训练样本。{error}")
+                sample = self.replace_training_sample(index, stage, trajectory, reference, anchor,
+                                                      initial, world_from_camera)
             if sample is None:
                 continue
 
@@ -1128,14 +1191,16 @@ class Calibration(Node):
                                        f"最大转角差对应点 {rotation_index}，{rotation_check.rotation_report()}。"
                                        f"最大位移差对应点 {distance_index}，{distance_check.distance_report()}。")
                 samples.append(sample)
+                position_directions.append(POSITION_OFFSETS[index - 1])
             elif stage == "Orientation":
                 motion = relative_motion_errors(anchor, fk, camera)
-                detail = f"{motion.rotation_report()}，{motion.distance_report()}"
+                detail = motion.rotation_report()
                 if motion.angle_error_deg > MAX_ORIENTATION_ROTATION_DIFF_DEG:
                     raise RuntimeError(f"姿态点 {index} 相对初始点，{detail}，"
                                        f"转角差超过 {MAX_ORIENTATION_ROTATION_DIFF_DEG:g}°。")
                 self.get_logger().info(f"姿态点 {index} 相对初始点，{detail}。")
                 samples.append(sample)
+                orientation_count += 1
             elif stage == "Validation":
                 motion = relative_motion_errors(anchor, fk, camera)
                 errors = validation_errors(model, fk, camera)
