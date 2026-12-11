@@ -1,18 +1,27 @@
 #!/usr/bin/env python3
 """规划并执行 G01 单臂 acc 到桌面标定板中心上方 2 mm 的运动，报告实际到位误差。
 
-先启动 MoveIt，再运行本脚本，例如
-  python3 g01_accuracy_test.py --left
-  python3 g01_accuracy_test.py --right
-脚本通过 USB 打开 RealSense 1920×1080、15 FPS 的彩色流。在预览窗口按回车开始识别棋盘，
-识别成功后再按回车开始解算、规划并执行。按 Esc 或 q 退出预览。
+先启动 MoveIt，再从项目根目录运行，例如
+  python3 -m camera.g01_accuracy_test --left
+  python3 -m camera.g01_accuracy_test --right
+脚本读取同目录的 g01_accuracy_calibration.json，打开指定分辨率的 RealSense 15 FPS 彩色流。
+启动后立即识别棋盘，在终端打印每帧 PnP 原始位姿和重投影误差。
+预览显示 Board ready 后，按一次回车开始运动求解、规划并执行。按 Esc 或 q 退出预览。
 桌面碰撞体保留在规划场景中，下一次运行会更新同名物体。
+
+
+右臂测试记录：
+棋盘原始 PnP（相机光学坐标系）XYZ (m) [-0.044871, -0.141634, 0.446441]，旋转向量 (rad) [-0.17414, 0.028497, -0.058269]，板面倾角 10.11°，
+棋盘原始 PnP（相机光学坐标系）XYZ (m) [-0.016997, 0.025846, 0.707436]，旋转向量 (rad) [-0.511422, -0.023211, -0.117447]，板面倾角 29.32°，重投影 RMSE 0.367 px
+棋盘原始 PnP（相机光学坐标系）XYZ (m) [0.011991, 0.104607, 0.776366]，旋转向量 (rad) [-0.597854, -0.007921, 0.0087]，板面倾角 34.26°，重投影 RMSE 0.340 px
 """
 
 import argparse
 from collections import Counter, deque
+import json
 import math
 import os
+from pathlib import Path
 import sys
 import time
 
@@ -49,32 +58,43 @@ PLAN_TIME = 10.0
 MOTION_SCALE = 0.10
 PREVIEW_MAX_FRAME_AGE_SEC = 0.25
 
-# 相机光学坐标系相对于各臂基座的外参，依次为 XYZ (m)、四元数 XYZW、标定头部角度 (rad)。
-HAND_EYE_CALIBRATION = {
-    "left": (
-        (0.15914582694075466, -0.1334127518137527, -0.14865413350383327),
-        (-0.25163152983625203, 0.6582885297456095, 0.2707091940805646, 0.6557852674754766),
-        0.7499717473983765,
-    ),
-    "right": (
-        (-0.16988089394839018,
-        -0.14668221732100156,
-        -0.20697035188594096),
-        (-0.27728085493810417,
-        -0.6515780691991948,
-        -0.26831141008402853,
-        0.6531235215808444),
-        0.7849993705749512,
-    ),
+CALIBRATION_FILE = Path(__file__).with_name("g01_accuracy_calibration.json")
 
-}
+
+def load_camera_calibration(arm):
+    try:
+        calibration = json.loads(CALIBRATION_FILE.read_text(encoding="utf-8"))
+        intrinsics = calibration["intrinsics"]
+        width, height = intrinsics["width"], intrinsics["height"]
+        k = np.asarray(intrinsics["camera_matrix"], dtype=float)
+        distortion = np.asarray(intrinsics["distortion_coefficients"], dtype=float)
+        extrinsics = calibration["extrinsics"][arm]
+        translation = np.asarray(extrinsics["translation_m"], dtype=float)
+        quaternion = np.asarray(extrinsics["quaternion_xyzw"], dtype=float)
+        head_angle = float(extrinsics["head_joint_rad"])
+    except (OSError, KeyError, TypeError, ValueError) as error:
+        raise RuntimeError(f"无法读取相机标定参数 {CALIBRATION_FILE}：{error}") from error
+
+    if type(width) is not int or type(height) is not int or min(width, height) <= 0:
+        raise RuntimeError(f"{CALIBRATION_FILE} 的图像宽高须为正整数。")
+    if (k.shape != (3, 3) or not np.isfinite(k).all() or min(k[0, 0], k[1, 1]) <= 0
+            or distortion.shape != (5,) or not np.isfinite(distortion).all()):
+        raise RuntimeError(f"{CALIBRATION_FILE} 需要有效的 3×3 内参矩阵和 5 个畸变系数。")
+    if (translation.shape != (3,) or not np.isfinite(translation).all()
+            or quaternion.shape != (4,) or not np.isfinite(quaternion).all()
+            or not np.any(quaternion) or not math.isfinite(head_angle)):
+        raise RuntimeError(f"{CALIBRATION_FILE} 的 {arm} 臂外参无效。")
+    return (width, height, k, distortion), (translation, quaternion, head_angle)
+
+
 def upward_board_normal(board, up_in_arm_base):
     # 两个向量都用所选臂的基座坐标表示。
     normal = board[:3, 2]
     return -normal if np.dot(normal, up_in_arm_base) < 0 else normal
 
 
-def read_board():
+def read_board(intrinsics):
+    width, height, k, distortion = intrinsics
     if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
         raise RuntimeError("标定板预览需要桌面图形会话。")
     try:
@@ -84,11 +104,16 @@ def read_board():
     cv = camera.cv
     window = "G01 Accuracy Test - Chessboard"
     window_open = False
-    detecting = False
     samples = deque(maxlen=MARKER_SAMPLE_COUNT)
     center = np.array([(PATTERN[0] - 1) / 2, (PATTERN[1] - 1) / 2, 0.0]) * SQUARE_M
     try:
-        camera.open_usb(width=640, height=480, fps=15)
+        camera.open_usb(width=width, height=height, fps=15)
+        if (camera.info.width, camera.info.height) != (width, height):
+            raise RuntimeError(f"相机实际分辨率 {camera.info.width}×{camera.info.height} "
+                               f"与标定内参的 {width}×{height} 不符。")
+        camera.info.k = k.ravel().tolist()
+        camera.info.d = distortion.tolist()
+        camera.info.distortion_model = "plumb_bob"
         cv.namedWindow(window, cv.WINDOW_NORMAL)
         window_open = True
         started_at = time.monotonic()
@@ -99,33 +124,37 @@ def read_board():
                 if last_frame is not None and time.monotonic() - last_frame > PREVIEW_MAX_FRAME_AGE_SEC:
                     samples.clear()
                 pixels = camera.pixels(image).copy()
-                status = "Press Enter to start detection"
                 color = (0, 180, 255)
-                if detecting:
-                    detection = camera.detect(image, camera.info, Counter())
-                    status = f"Searching for {PATTERN[0]}x{PATTERN[1]} inner corners"
-                    if detection is None:
-                        samples.clear()
+                detection = camera.detect(image, camera.info, Counter())
+                status = f"Searching for {PATTERN[0]}x{PATTERN[1]} inner corners"
+                if detection is None:
+                    samples.clear()
+                else:
+                    pose, rmse, corners = detection
+                    raw_xyz = pose[:3, 3].round(6).tolist()
+                    raw_rvec, _ = cv.Rodrigues(pose[:3, :3])
+                    # 棋盘 Z 轴是板面法线，取绝对值使倾角与法线正反无关。
+                    tilt_deg = math.degrees(math.acos(min(1.0, abs(pose[2, 2]))))
+                    print(f"棋盘原始 PnP（相机光学坐标系）XYZ (m) {raw_xyz}，"
+                          f"旋转向量 (rad) {raw_rvec.ravel().round(6).tolist()}，"
+                          f"板面倾角 {tilt_deg:.2f}°，"
+                          f"重投影 RMSE {rmse:.3f} px", flush=True)
+                    cv.drawChessboardCorners(pixels, PATTERN, corners, True)
+                    if rmse <= MAX_REPROJECTION_PX:
+                        board = pose.copy()
+                        board[:3, 3] += pose[:3, :3] @ center
+                        # 保留原抓取目标的朝向约定，X 沿列、Y 反行方向、Z 朝棋盘正面。
+                        board[:3, 1:3] *= -1
+                        samples.append(board)
+                        rvec, _ = cv.Rodrigues(board[:3, :3])
+                        cv.drawFrameAxes(pixels, k, distortion, rvec, board[:3, 3], 2 * SQUARE_M)
+                        status = f"Board detected: {len(samples)}/{MARKER_SAMPLE_COUNT}, RMS {rmse:.2f} px"
+                        if len(samples) == MARKER_SAMPLE_COUNT:
+                            status = "Board ready. Press Enter to plan and execute"
+                            color = (0, 220, 0)
                     else:
-                        pose, rmse, corners = detection
-                        cv.drawChessboardCorners(pixels, PATTERN, corners, True)
-                        if rmse <= MAX_REPROJECTION_PX:
-                            board = pose.copy()
-                            board[:3, 3] += pose[:3, :3] @ center
-                            # 保留原抓取目标的朝向约定，X 沿列、Y 反行方向、Z 朝棋盘正面。
-                            board[:3, 1:3] *= -1
-                            samples.append(board)
-                            K = np.asarray(camera.info.k).reshape(3, 3)
-                            distortion = np.asarray(camera.info.d)
-                            rvec, _ = cv.Rodrigues(board[:3, :3])
-                            cv.drawFrameAxes(pixels, K, distortion, rvec, board[:3, 3], 2 * SQUARE_M)
-                            status = f"Board detected: {len(samples)}/{MARKER_SAMPLE_COUNT}, RMS {rmse:.2f} px"
-                            if len(samples) == MARKER_SAMPLE_COUNT:
-                                status = "Board ready. Press Enter to plan and execute"
-                                color = (0, 220, 0)
-                        else:
-                            samples.clear()
-                            status = f"Reprojection RMS too high: {rmse:.2f} px"
+                        samples.clear()
+                        status = f"Reprojection RMS too high: {rmse:.2f} px"
                 cv.putText(pixels, status, (12, 26), cv.FONT_HERSHEY_SIMPLEX, 0.60, color, 2)
                 cv.putText(pixels, "Esc / Q: quit", (12, 50), cv.FONT_HERSHEY_SIMPLEX, 0.55, color, 1)
                 cv.imshow(window, pixels)
@@ -142,15 +171,13 @@ def read_board():
             frame_age = time.monotonic() - (started_at if last_frame is None else last_frame)
             if frame_age > 5.0:
                 raise RuntimeError("等待 RealSense 彩色图像超时。")
-            if key in (10, 13) and last_frame is not None and frame_age <= PREVIEW_MAX_FRAME_AGE_SEC:
-                if not detecting:
-                    detecting = True
-                elif len(samples) == MARKER_SAMPLE_COUNT:
-                    poses = np.stack(samples)
-                    board = np.eye(4)
-                    board[:3, 3] = np.median(poses[:, :3, 3], axis=0)
-                    board[:3, :3] = Rotation.from_matrix(poses[:, :3, :3]).mean().as_matrix()
-                    return board
+            if (key in (10, 13) and last_frame is not None
+                    and frame_age <= PREVIEW_MAX_FRAME_AGE_SEC and len(samples) == MARKER_SAMPLE_COUNT):
+                poses = np.stack(samples)
+                board = np.eye(4)
+                board[:3, 3] = np.median(poses[:, :3, 3], axis=0)
+                board[:3, :3] = Rotation.from_matrix(poses[:, :3, :3]).mean().as_matrix()
+                return board
     except cv.error as error:
         raise RuntimeError(f"OpenCV 标定板识别或预览失败：{error}") from error
     finally:
@@ -351,14 +378,14 @@ class AccuracyTest(Node):
               f"姿态误差 {angle_deg:.4f}°。")
 
     def run(self):
-        self.get_logger().info("请在相机预览窗口按回车开始识别，识别成功后再按回车开始解算。")
-        camera_from_board = read_board()
+        intrinsics, (translation, quaternion, calibrated_angle) = load_camera_calibration(self.args.arm)
+        self.get_logger().info("已开始识别棋盘。预览显示 Board ready 后，按回车开始运动求解。")
+        camera_from_board = read_board(intrinsics)
         for client in (self.fk, self.scene, self.ik, self.planner):
             if not client.wait_for_service(timeout_sec=5.0):
                 raise RuntimeError(f"MoveIt 服务 {client.srv_name} 不可用。")
         if not self.executor_client.wait_for_server(timeout_sec=5.0):
             raise RuntimeError("MoveIt /execute_trajectory 不可用。")
-        translation, quaternion, calibrated_angle = HAND_EYE_CALIBRATION[self.args.arm]
         base_from_camera = np.eye(4)
         base_from_camera[:3, :3] = Rotation.from_quat(quaternion).as_matrix()
         base_from_camera[:3, 3] = translation
