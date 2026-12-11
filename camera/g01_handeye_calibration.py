@@ -328,7 +328,7 @@ class ChessboardCamera:
             node.create_subscription(CameraInfo, args.info_topic, self.on_info, qos_profile_sensor_data)
             node.create_subscription(Image, args.image_topic, self.on_image, qos_profile_sensor_data)
 
-    def open_usb(self):
+    def open_usb(self, *, width=640, height=480, fps=30):
         try:
             import pyrealsense2 as rs
         except ImportError as error:
@@ -337,7 +337,7 @@ class ChessboardCamera:
         try:
             pipeline = rs.pipeline()
             config = rs.config()
-            config.enable_stream(rs.stream.color, 640, 480, rs.format.bgr8, 30)
+            config.enable_stream(rs.stream.color, width, height, rs.format.bgr8, fps)
             profile = pipeline.start(config)
         except RuntimeError as error:
             raise RuntimeError(f"无法打开 RealSense 彩色流，请检查 USB 连接及相机是否被占用：{error}") from error
