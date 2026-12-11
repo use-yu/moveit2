@@ -510,7 +510,7 @@
   <joint name="${prefix}acc_to_${link_prefix}6" type="fixed">
     <parent link="${prefix}JZ" />
     <child link="${prefix}acc" />
-    <origin xyz="-0.1135 ${-0.066 if prefix == 'r_' else 0.066} 0.1265" rpy="3.1416 0 1.5708" />
+    <origin xyz="-0.109 ${-0.066 if prefix == 'r_' else 0.066} 0.1265" rpy="3.1416 0 1.5708" />
   </joint>
 
   <link name="${prefix}ban">
