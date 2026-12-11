@@ -58,6 +58,7 @@ from tempfile import NamedTemporaryFile
 import time
 
 import numpy as np
+from scipy.optimize import least_squares
 from scipy.spatial.transform import Rotation
 
 import rclpy
@@ -245,6 +246,12 @@ def validation_errors(model, fk, camera):
     }
 
 
+def chessboard_points():
+    points = np.zeros((PATTERN[0] * PATTERN[1], 3), np.float32)
+    points[:, :2] = np.mgrid[:PATTERN[0], :PATTERN[1]].T.reshape(-1, 2) * SQUARE_M
+    return points
+
+
 def handeye_result(name, transform, board_in_ee, fk, camera, samples):
     boards = np.linalg.inv(fk) @ transform @ camera
     trans_errors = np.linalg.norm(boards[:, :3, 3] - board_in_ee[:3, 3], axis=1)
@@ -270,6 +277,47 @@ def handeye_result(name, transform, board_in_ee, fk, camera, samples):
         "max_board_point_error_sample_index": samples[board_worst].get("index", board_worst),
         "score_m": score,
     }
+
+
+def refine_reprojection(baseline, fk, camera, samples, cv):
+    points = chessboard_points().astype(float)
+    observations = [(np.asarray(s["corners_px"]), np.asarray(s["camera_matrix"]),
+                     np.asarray(s["distortion_coefficients"])) for s in samples]
+
+    def unpack(parameters):
+        poses = np.repeat(np.eye(4)[None], 2, axis=0)
+        parameters = parameters.reshape(2, 6)
+        poses[:, :3, :3] = Rotation.from_rotvec(parameters[:, :3]).as_matrix()
+        poses[:, :3, 3] = parameters[:, 3:]
+        return poses
+
+    def residuals(parameters):
+        base_from_camera, ee_from_board = unpack(parameters)
+        camera_from_boards = np.linalg.inv(base_from_camera) @ fk @ ee_from_board
+        deltas = []
+        for pose, (corners, k, d) in zip(camera_from_boards, observations):
+            projected, _ = cv.projectPoints(points, Rotation.from_matrix(pose[:3, :3]).as_rotvec(),
+                                            pose[:3, 3], k, d)
+            deltas.append(projected.reshape(-1, 2) - corners)
+        return np.concatenate(deltas).ravel()
+
+    initial_poses = np.asarray([baseline["T_base_camera"], baseline["T_ee_board"]])
+    initial = np.column_stack((Rotation.from_matrix(initial_poses[:, :3, :3]).as_rotvec(),
+                               initial_poses[:, :3, 3])).ravel()
+    before = residuals(initial)
+    fitted = least_squares(residuals, initial, loss="soft_l1", f_scale=1.0, x_scale="jac", max_nfev=200)
+    if not fitted.success or not np.isfinite(fitted.x).all() or not np.isfinite(fitted.fun).all():
+        raise ValueError("联合重投影优化未收敛到有限解。")
+    transform, board_in_ee = unpack(fitted.x)
+    camera_from_boards = np.linalg.inv(transform) @ fk @ board_in_ee
+    depths = points @ camera_from_boards[:, 2, :3].T + camera_from_boards[:, 2, 3]
+    if np.any(depths <= 0):
+        raise ValueError("联合重投影优化得到相机后方的训练角点。")
+
+    result = handeye_result(f"{baseline['method']} + 重投影联合优化", transform, board_in_ee, fk, camera, samples)
+    baseline["training_reprojection_rmse_px"] = float(np.sqrt(2 * np.mean(before**2)))
+    result["training_reprojection_rmse_px"] = float(np.sqrt(2 * np.mean(fitted.fun**2)))
+    return result
 
 
 def solve_handeye(samples, cv):
@@ -309,6 +357,12 @@ def solve_handeye(samples, cv):
         results.append(handeye_result(name, transform, board_in_ee, fk, camera, samples))
     if not results:
         raise RuntimeError("四种手眼算法都未得到有效解。")
+    calibration = {"methods": results}
+    for baseline in tuple(results):
+        try:
+            results.append(refine_reprojection(baseline, fk, camera, samples, cv))
+        except (ValueError, np.linalg.LinAlgError, cv.error) as error:
+            calibration.setdefault("refinement_errors", {})[baseline["method"]] = str(error)
     results.sort(key=lambda result: result["score_m"])
     best = next((result for result in results
                  if result["max_board_point_error_mm"] <= MAX_CALIBRATION_ERROR_MM), None)
@@ -317,7 +371,8 @@ def solve_handeye(samples, cv):
         error, index = closest["max_board_point_error_mm"], closest["max_board_point_error_sample_index"]
         raise RuntimeError(f"标定样本最大点位偏差最低仍为 {error:.2f} mm（{closest['method']}，点 {index}），"
                            f"超过 {MAX_CALIBRATION_ERROR_MM:g} mm，请检查棋盘安装和机械臂运动学。")
-    return {"best": best, "methods": results}
+    calibration["best"] = best
+    return calibration
 
 
 class ChessboardCamera:
@@ -329,8 +384,7 @@ class ChessboardCamera:
         self.images = deque(maxlen=6)
         self.detections = deque(maxlen=self.images.maxlen)
         self.pipeline = None
-        self.points = np.zeros((PATTERN[0] * PATTERN[1], 3), np.float32)
-        self.points[:, :2] = np.mgrid[:PATTERN[0], :PATTERN[1]].T.reshape(-1, 2) * SQUARE_M
+        self.points = chessboard_points()
         if not args.start_camera:
             node.create_subscription(CameraInfo, args.info_topic, self.on_info, qos_profile_sensor_data)
             node.create_subscription(Image, args.image_topic, self.on_image, qos_profile_sensor_data)
@@ -880,6 +934,9 @@ class Calibration(Node):
                     "joint_positions_rad_or_m": nearest[2], "camera_frame": image.header.frame_id,
                     "T_base_ee": self.fk(nearest[2], self.base).tolist(),
                     "T_camera_board": matrix.tolist(), "reprojection_rmse_px": rmse,
+                    "corners_px": corners.reshape(-1, 2).tolist(),
+                    "camera_matrix": np.asarray(info.k).reshape(3, 3).tolist(),
+                    "distortion_coefficients": list(info.d),
                 }
 
         if paired:
@@ -1228,6 +1285,23 @@ class Calibration(Node):
                 checks.append({"index": index, "max_board_point_error_mm": error * 1000})
 
         if calibration is not None:
+            for method, error in calibration.get("refinement_errors", {}).items():
+                self.get_logger().warning(f"未得到 {method} 的联合优化结果。{error}")
+            for method in calibration["methods"]:
+                if "training_reprojection_rmse_px" not in method:
+                    continue
+                comparison = [
+                    {"index": sample["index"], **validation_errors(
+                        method, np.asarray(sample["T_base_ee"]), np.asarray(sample["T_camera_board"]))}
+                    for sample in validation
+                ]
+                worst = max(comparison, key=lambda sample: sample["max_board_point_error_mm"])
+                method["validation_samples"] = comparison
+                method["validation_max_board_point_error_mm"] = worst["max_board_point_error_mm"]
+                method["validation_max_board_point_error_sample_index"] = worst["index"]
+                self.get_logger().info(f"{method['method']} 训练重投影 RMSE {method['training_reprojection_rmse_px']:.3f} px，"
+                                       f"独立验收角点最大偏差 {worst['max_board_point_error_mm']:.2f} mm"
+                                       f"（点 {worst['index']}）。")
             translation_worst = max(validation, key=lambda sample: sample["board_translation_error_mm"])
             rotation_worst = max(validation, key=lambda sample: sample["board_rotation_error_deg"])
             corner_worst = max(validation, key=lambda sample: sample["max_board_point_error_mm"])
