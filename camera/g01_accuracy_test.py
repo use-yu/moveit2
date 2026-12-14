@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """规划并执行 G01 单臂 acc 到桌面标定板中心上方 2 mm 的运动，报告实际到位误差。
 
+注意：
+末端坐标系和模型不重合，因为DH参数不一样显示会有错位
+
 先启动 MoveIt，再从项目根目录运行，例如
   python3 -m camera.g01_accuracy_test --left
   python3 -m camera.g01_accuracy_test --right
