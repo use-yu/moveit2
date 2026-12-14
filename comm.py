@@ -179,24 +179,28 @@ class G01Comm(Node):
         self._touch_group("head")
 
     def _publish_joint_states(self) -> None:
-        if not (self._left_rx and self._right_rx and self._lift_rx and self._waist_rx and self._head_rx):
+        now = self.get_clock().now()
+        timeout_ns = int(self._part_timeout_sec * 1e9)
+        unavailable = []
+        for part in ("left", "right", "lift", "waist", "head"):
+            topic = getattr(self._topics, f"{part}_state_topic")
+            if not getattr(self, f"_{part}_rx"):
+                unavailable.append(f"{topic} 尚未收到有效反馈")
+                continue
+            age_ns = now.nanoseconds - getattr(self, f"_{part}_last_ns")
+            if self._part_timeout_sec > 0.0 and age_ns > timeout_ns:
+                unavailable.append(f"{topic} 已 {age_ns / 1e9:.2f} 秒未收到有效反馈"
+                                   f"（上限 {self._part_timeout_sec:g} 秒）")
+        if unavailable:
+            # 任意一部分未就绪时暂停发布，避免 MoveIt / ros2_control 使用过期状态。
+            self.get_logger().warning(
+                f"暂停发布 {self._topics.state_topic}，{'；'.join(unavailable)}",
+                throttle_duration_sec=1.0,
+            )
             return
 
-        # 任意一部分超时则暂停发布（避免 MoveIt / ros2_control 使用过期状态）
-        if self._part_timeout_sec > 0.0:
-            now_ns = self.get_clock().now().nanoseconds
-            timeout_ns = int(self._part_timeout_sec * 1e9)
-            if (
-                now_ns - self._left_last_ns > timeout_ns
-                or now_ns - self._right_last_ns > timeout_ns
-                or now_ns - self._lift_last_ns > timeout_ns
-                or now_ns - self._waist_last_ns > timeout_ns
-                or now_ns - self._head_last_ns > timeout_ns
-            ):
-                return
-
         msg = JointState()
-        msg.header.stamp = self.get_clock().now().to_msg()
+        msg.header.stamp = now.to_msg()
         msg.name = list(JOINT_ORDER)
         msg.position = [float(self._pos.get(n, 0.0)) for n in JOINT_ORDER]
         self._state_pub.publish(msg)

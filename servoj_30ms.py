@@ -31,6 +31,8 @@
 # dobot_msgs_v4/srv/ClearError，在现有 Dashboard 连接上清错并恢复 ENABLE。
 # /g01/dual_arm/disable_robot 使用 dobot_msgs_v4/srv/DisableRobot，一次调用
 # 同时关闭双臂 ServoJ 指令入口、清缓存并让左右机械臂掉使能。
+from datetime import datetime
+import errno
 import json
 import socket
 from time import sleep
@@ -175,6 +177,7 @@ class fankuis():
         self.socket_feedback = 0
         self._recv_buffer = bytearray()
         self._last_error_log_time = 0.0
+        self.last_feedback = None
 
         if self.port == 30005 or self.port == 30004:
             self.socket_feedback = socket.socket()
@@ -237,6 +240,7 @@ class fankuis():
             ft_sensor = feedback['six_force_value'].copy()
             ft_sensor_online = int(feedback['six_force_online'])
             actual_tcp_force = feedback['actual_TCP_force'].copy()
+            self.last_feedback = (time.monotonic(), int(feedback['robot_mode']))
             return [tool_v, tool_j, tool_i, tcp_force, ft_sensor, ft_sensor_online, actual_tcp_force]
         except (OSError, ConnectionError, ValueError) as error:
             self._log_feedback_error(error)
@@ -1352,42 +1356,66 @@ def create_client_socket(ip, port):
     return client_socket
 
 client_sockets = [create_client_socket(ip, SERVER_PORT) for ip in SERVER_ADDRESSES]
-def worker(client_socket, name):  #子线程接受模式
+
+
+def log_dashboard_disconnect(name, feedback, latest_reply, error):
+    if error is None:
+        reason = "对端关闭 TCP 连接（EOF）"
+    else:
+        error_code = errno.errorcode.get(error.errno, type(error).__name__)
+        reason = f"接收失败（{error_code}，{error}）"
+        if error.errno == errno.ECONNRESET:
+            reason = f"TCP 连接被重置（{error_code}，{error}），重置原因待查"
+
+    now = time.monotonic()
+    reply = "本次接收线程启动后无完整 Dashboard 回复"
+    if latest_reply is not None:
+        received_at, text = latest_reply
+        reply = f"最近 Dashboard 回复距今 {now - received_at:.3f} 秒，内容 {text!r}"
+    feedback_status = f"{feedback.port} 端口尚无有效反馈"
+    last_feedback = feedback.last_feedback
+    if last_feedback is not None:
+        received_at, mode = last_feedback
+        feedback_status = (f"{feedback.port} 端口最近有效反馈距今 {now - received_at:.3f} 秒，"
+                           f"RobotMode={robot_mode_text(mode)}")
+    stamp = datetime.now().astimezone().isoformat(timespec="milliseconds")
+    print(f"[{stamp}] {name} Dashboard {feedback.ip}:{SERVER_PORT} 断开，{reason}。"
+          f"{reply}。{feedback_status}。驱动结束双臂反馈循环。", flush=True)
+
+
+def worker(client_socket, name, feedback):
     global stop
     recv_buffer = DASHBOARD_RECV_BUFFERS.pop(client_socket, "")
+    latest_reply = None
+    disconnect_error = None
     while stop:
         try:
-            data = client_socket.recv(1024).decode()
-            if data:
-                recv_buffer += data
-                responses = recv_buffer.split(";")
-                recv_buffer = responses.pop()
-                for result, response_text in iter_dashboard_responses(";".join(responses)):
-                    if deliver_runtime_dashboard_response(
-                        client_socket,
-                        response_text,
-                    ):
-                        continue
-                    print(f'{name} 返回：{response_text};')
-                    if result != 0:
-                        # 运动报警会令 ServoJ 返回非零。保留 ROS 节点、反馈线程
-                        # 和 Dashboard 接收线程，等待 clear_error 服务恢复；真正的
-                        # socket 断开仍在下面停止整个桥接程序。
-                        print(
-                            f'{name} 返回异常({result})：{response_text};，'
-                            '保持连接并等待清错服务'
-                        )
-            else:
-                stop = False
-                print(f'{name} 连接断开，停止运动')
-                break
+            data = client_socket.recv(1024)
         except BlockingIOError:
             time.sleep(0.001)
+            continue
         except OSError as e:
-            if stop:
-                stop = False
-                print(f'{name} 接收失败：{e}，停止运动')
+            disconnect_error = e
             break
+        if not data:
+            break
+
+        recv_buffer += data.decode()
+        responses = recv_buffer.split(";")
+        recv_buffer = responses.pop()
+        for result, response_text in iter_dashboard_responses(";".join(responses)):
+            latest_reply = (time.monotonic(), response_text)
+            if deliver_runtime_dashboard_response(client_socket, response_text):
+                continue
+            print(f'{name} 返回：{response_text};')
+            if result != 0:
+                # 返回非零时保持连接，等待 clear_error 服务恢复。
+                print(f'{name} 返回异常({result})：{response_text};，保持连接并等待清错服务')
+    if stop:
+        stop = False
+        log_dashboard_disconnect(name, feedback, latest_reply, disconnect_error)
+
+
 time_h = time.time()
 state_node = None
 try:
@@ -1413,10 +1441,11 @@ try:
             args=(feedback_connections[side], side, state_node))  # 机器状态反馈线程
         feed_thread1.daemon = True
         feed_thread1.start()
-    for index, client_socket in enumerate(client_sockets, start=1):
+    for index, (side, client_socket) in enumerate(zip(feedback_connections, client_sockets), start=1):
+        arm_name = "左臂" if side == "left" else "右臂"
         feed_thread = threading.Thread(
             target=worker,
-            args=(client_socket, f'第{index}个机械臂'))  # 机器状态反馈线程
+            args=(client_socket, f"第{index}个机械臂（{arm_name}）", feedback_connections[side]))
         feed_thread.daemon = True
         feed_thread.start()
     # 复位

@@ -52,7 +52,7 @@ from camera.g01_handeye_calibration import ChessboardCamera, MAX_REPROJECTION_PX
 WORLD_FRAME = "world"
 TABLE_ID = "g01_accuracy_test_table"
 TABLE_SIZE = (2.0, 0.7, 0.01)
-TARGET_HEIGHT_M = 0.002
+TARGET_HEIGHT_M = 0.003
 JOINT_TOLERANCE = 0.0001  # rad
 PLAN_TIME = 10.0
 MOTION_SCALE = 0.10

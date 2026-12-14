@@ -58,7 +58,6 @@ from tempfile import NamedTemporaryFile
 import time
 
 import numpy as np
-from scipy.optimize import least_squares
 from scipy.spatial.transform import Rotation
 
 import rclpy
@@ -279,47 +278,6 @@ def handeye_result(name, transform, board_in_ee, fk, camera, samples):
     }
 
 
-def refine_reprojection(baseline, fk, camera, samples, cv):
-    points = chessboard_points().astype(float)
-    observations = [(np.asarray(s["corners_px"]), np.asarray(s["camera_matrix"]),
-                     np.asarray(s["distortion_coefficients"])) for s in samples]
-
-    def unpack(parameters):
-        poses = np.repeat(np.eye(4)[None], 2, axis=0)
-        parameters = parameters.reshape(2, 6)
-        poses[:, :3, :3] = Rotation.from_rotvec(parameters[:, :3]).as_matrix()
-        poses[:, :3, 3] = parameters[:, 3:]
-        return poses
-
-    def residuals(parameters):
-        base_from_camera, ee_from_board = unpack(parameters)
-        camera_from_boards = np.linalg.inv(base_from_camera) @ fk @ ee_from_board
-        deltas = []
-        for pose, (corners, k, d) in zip(camera_from_boards, observations):
-            projected, _ = cv.projectPoints(points, Rotation.from_matrix(pose[:3, :3]).as_rotvec(),
-                                            pose[:3, 3], k, d)
-            deltas.append(projected.reshape(-1, 2) - corners)
-        return np.concatenate(deltas).ravel()
-
-    initial_poses = np.asarray([baseline["T_base_camera"], baseline["T_ee_board"]])
-    initial = np.column_stack((Rotation.from_matrix(initial_poses[:, :3, :3]).as_rotvec(),
-                               initial_poses[:, :3, 3])).ravel()
-    before = residuals(initial)
-    fitted = least_squares(residuals, initial, loss="soft_l1", f_scale=1.0, x_scale="jac", max_nfev=200)
-    if not fitted.success or not np.isfinite(fitted.x).all() or not np.isfinite(fitted.fun).all():
-        raise ValueError("联合重投影优化未收敛到有限解。")
-    transform, board_in_ee = unpack(fitted.x)
-    camera_from_boards = np.linalg.inv(transform) @ fk @ board_in_ee
-    depths = points @ camera_from_boards[:, 2, :3].T + camera_from_boards[:, 2, 3]
-    if np.any(depths <= 0):
-        raise ValueError("联合重投影优化得到相机后方的训练角点。")
-
-    result = handeye_result(f"{baseline['method']} + 重投影联合优化", transform, board_in_ee, fk, camera, samples)
-    baseline["training_reprojection_rmse_px"] = float(np.sqrt(2 * np.mean(before**2)))
-    result["training_reprojection_rmse_px"] = float(np.sqrt(2 * np.mean(fitted.fun**2)))
-    return result
-
-
 def solve_handeye(samples, cv):
     fk = np.asarray([sample["T_base_ee"] for sample in samples])
     camera = np.asarray([sample["T_camera_board"] for sample in samples])
@@ -357,12 +315,6 @@ def solve_handeye(samples, cv):
         results.append(handeye_result(name, transform, board_in_ee, fk, camera, samples))
     if not results:
         raise RuntimeError("四种手眼算法都未得到有效解。")
-    calibration = {"methods": results}
-    for baseline in tuple(results):
-        try:
-            results.append(refine_reprojection(baseline, fk, camera, samples, cv))
-        except (ValueError, np.linalg.LinAlgError, cv.error) as error:
-            calibration.setdefault("refinement_errors", {})[baseline["method"]] = str(error)
     results.sort(key=lambda result: result["score_m"])
     best = next((result for result in results
                  if result["max_board_point_error_mm"] <= MAX_CALIBRATION_ERROR_MM), None)
@@ -371,8 +323,7 @@ def solve_handeye(samples, cv):
         error, index = closest["max_board_point_error_mm"], closest["max_board_point_error_sample_index"]
         raise RuntimeError(f"标定样本最大点位偏差最低仍为 {error:.2f} mm（{closest['method']}，点 {index}），"
                            f"超过 {MAX_CALIBRATION_ERROR_MM:g} mm，请检查棋盘安装和机械臂运动学。")
-    calibration["best"] = best
-    return calibration
+    return {"best": best, "methods": results}
 
 
 class ChessboardCamera:
@@ -541,6 +492,8 @@ class Calibration(Node):
         self.required += [f"{s}_arm_joint{i}" for s in ("l", "r") for i in range(1, 7)]
         self.fixed = [name for name in self.required if name not in self.arm]
         self.history = deque(maxlen=300)
+        self.last_joint_rx = None
+        self.invalid_joints = []
         self.create_subscription(JointState, args.joint_topic, self.on_joints, qos_profile_sensor_data)
         self.fk_client = self.create_client(GetPositionFK, "/compute_fk")
         self.ik_client = self.create_client(GetPositionIK, "/compute_ik")
@@ -560,10 +513,24 @@ class Calibration(Node):
         self.vision_worker = ThreadPoolExecutor(max_workers=1)
 
     def on_joints(self, msg):
+        self.last_joint_rx = time.monotonic()
         joints = dict(zip(msg.name, msg.position))
-        if all(name in joints and math.isfinite(joints[name]) for name in self.required):
-            self.history.append((time.monotonic(), stamp_ns(msg.header.stamp),
+        self.invalid_joints = [name for name in self.required
+                               if name not in joints or not math.isfinite(joints[name])]
+        if not self.invalid_joints:
+            self.history.append((self.last_joint_rx, stamp_ns(msg.header.stamp),
                                  {name: joints[name] for name in self.required}))
+
+    def joint_feedback_status(self, now):
+        topic = self.args.joint_topic
+        if self.last_joint_rx is None:
+            return f"{topic} 尚未收到任何消息"
+        last_rx_age = now - self.last_joint_rx
+        age = f"距上一帧完整反馈 {now - self.history[-1][0]:.2f} 秒" if self.history else "尚未收到完整反馈"
+        detail = f"{topic} 距上一条消息 {last_rx_age:.2f} 秒，{age}"
+        if self.invalid_joints:
+            detail += f"，上一条消息缺少有效位置的关节为 {', '.join(self.invalid_joints)}"
+        return detail
 
     def detect_frame(self, image, info, rejected):
         # 高分辨率角点检测期间继续取图和接收关节反馈。
@@ -614,7 +581,7 @@ class Calibration(Node):
             5.0,
         )
         if value is None:
-            raise RuntimeError(f"{self.args.joint_topic} 未收到完整的 G01 关节反馈。")
+            raise RuntimeError(f"5 秒内未收到新的完整 G01 关节反馈（{self.joint_feedback_status(time.monotonic())}）。")
         return value
 
     def require_close(self, actual, expected, names, angle_tol, label):
@@ -800,7 +767,8 @@ class Calibration(Node):
         check = self.motion_check
         now = time.monotonic()
         if not self.history or now - self.history[-1][0] > MOTION_DATA_TIMEOUT:
-            raise RuntimeError("运动期间关节反馈中断。")
+            raise RuntimeError(f"运动期间超过 {MOTION_DATA_TIMEOUT:g} 秒未收到完整关节反馈"
+                               f"（{self.joint_feedback_status(now)}）。")
         self.require_close(self.history[-1][2], check.reference, self.fixed, 0.005, "运动期间固定关节发生移动")
 
         if check.pending is not None and check.pending[0].done():
@@ -1285,11 +1253,7 @@ class Calibration(Node):
                 checks.append({"index": index, "max_board_point_error_mm": error * 1000})
 
         if calibration is not None:
-            for method, error in calibration.get("refinement_errors", {}).items():
-                self.get_logger().warning(f"未得到 {method} 的联合优化结果。{error}")
             for method in calibration["methods"]:
-                if "training_reprojection_rmse_px" not in method:
-                    continue
                 comparison = [
                     {"index": sample["index"], **validation_errors(
                         method, np.asarray(sample["T_base_ee"]), np.asarray(sample["T_camera_board"]))}
@@ -1299,8 +1263,7 @@ class Calibration(Node):
                 method["validation_samples"] = comparison
                 method["validation_max_board_point_error_mm"] = worst["max_board_point_error_mm"]
                 method["validation_max_board_point_error_sample_index"] = worst["index"]
-                self.get_logger().info(f"{method['method']} 训练重投影 RMSE {method['training_reprojection_rmse_px']:.3f} px，"
-                                       f"独立验收角点最大偏差 {worst['max_board_point_error_mm']:.2f} mm"
+                self.get_logger().info(f"{method['method']} 独立验收角点最大偏差 {worst['max_board_point_error_mm']:.2f} mm"
                                        f"（点 {worst['index']}）。")
             translation_worst = max(validation, key=lambda sample: sample["board_translation_error_mm"])
             rotation_worst = max(validation, key=lambda sample: sample["board_rotation_error_deg"])

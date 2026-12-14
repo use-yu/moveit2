@@ -72,18 +72,22 @@ class CameraTransformTest(unittest.TestCase):
 class HeadFeedbackTest(unittest.TestCase):
     def test_head_is_required_and_stale_or_invalid_feedback_cannot_refresh_it(self):
         published = []
+        warnings = []
         now = SimpleNamespace(nanoseconds=1_000_000_000, to_msg=lambda: c.JointState().header.stamp)
         node = SimpleNamespace(
+            _topics=c._load_topics(),
             _pos=dict.fromkeys(c.JOINT_ORDER, 0.),
             _left_rx=True, _right_rx=True, _lift_rx=True, _waist_rx=True, _head_rx=False,
             _left_last_ns=now.nanoseconds, _right_last_ns=now.nanoseconds,
             _lift_last_ns=now.nanoseconds, _waist_last_ns=now.nanoseconds, _head_last_ns=0,
             _part_timeout_sec=.5, get_clock=lambda: SimpleNamespace(now=lambda: now),
+            get_logger=lambda: SimpleNamespace(warning=lambda message, **_: warnings.append(message)),
             _state_pub=SimpleNamespace(publish=published.append),
         )
         node._touch_group = lambda group: c.G01Comm._touch_group(node, group)
         c.G01Comm._publish_joint_states(node)
         self.assertFalse(published)
+        self.assertIn("/driver_report/camera_motor_info 尚未收到有效反馈", warnings[-1])
         c.G01Comm._on_head_state(node, SimpleNamespace(position=.2854))
         c.G01Comm._publish_joint_states(node)
         self.assertEqual(published[-1].position[published[-1].name.index('head_joint')], .2854)
@@ -94,6 +98,10 @@ class HeadFeedbackTest(unittest.TestCase):
         c.G01Comm._on_head_state(node, SimpleNamespace(position=float('nan')))
         c.G01Comm._publish_joint_states(node)
         self.assertEqual(len(published), 1)
+        self.assertIn("/driver_report/camera_motor_info 已 0.60 秒", warnings[-1])
+        c.G01Comm._on_head_state(node, SimpleNamespace(position=.3))
+        c.G01Comm._publish_joint_states(node)
+        self.assertEqual(len(published), 2)
         self.assertEqual(len(c.LEFT_JOINTS), 6)
         self.assertEqual(len(c.RIGHT_JOINTS), 6)
 
