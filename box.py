@@ -491,6 +491,58 @@ def merge_dual_arm_cartesian_trajectories(
     return merged
 
 
+def read_aruco_pose(node, target_id):
+    """Aggregate fresh detections of the target marker."""
+    samples = []
+    mismatched_frame = None
+
+    def on_poses(msg):
+        nonlocal mismatched_frame
+        if len(msg.data) % 8:
+            return
+        source_frame = msg.layout.dim[0].label if msg.layout.dim else ""
+        if source_frame != CAMERA_FRAME:
+            mismatched_frame = source_frame or "未标记"
+            return
+        # /aruco_poses packs [x, y, z, qx, qy, qz, qw, id] for each tag.
+        for start in range(0, len(msg.data), 8):
+            *pose, marker_id = msg.data[start:start + 8]
+            if marker_id != target_id or not all(map(isfinite, pose)):
+                continue
+            try:
+                rotation = Rotation.from_quat(pose[3:])
+            except ValueError:
+                continue
+            samples.append((pose[:3], rotation))
+            break
+
+    subscription = node.create_subscription(Float64MultiArray, "/aruco_poses", on_poses, 1)
+    try:
+        deadline = monotonic() + TIMEOUT_SEC
+        while len(samples) < MARKER_SAMPLE_COUNT and rclpy.ok():
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                break
+            rclpy.spin_once(node, timeout_sec=remaining)
+    finally:
+        node.destroy_subscription(subscription)
+
+    if len(samples) < MARKER_SAMPLE_COUNT:
+        if mismatched_frame is not None:
+            node.get_logger().error(f"/aruco_poses 的坐标系为 {mismatched_frame}，要求 {CAMERA_FRAME}。")
+        node.get_logger().error(
+            f"/aruco_poses 中标签 {target_id} 的有效位姿只收到 "
+            f"{len(samples)}/{MARKER_SAMPLE_COUNT} 条"
+        )
+        return None
+
+    positions, rotations = zip(*samples)
+    position = np.median(positions, axis=0)
+    rotation = Rotation.concatenate(rotations).mean()
+    node.get_logger().info(f"已汇总标签 {target_id} 的 {MARKER_SAMPLE_COUNT} 条有效位姿")
+    return make_pose(position, rotation)
+
+
 class BoxNode(Node):
     def __init__(self, sim=False):
         super().__init__("aruco_box_obstacle")
@@ -527,55 +579,7 @@ class BoxNode(Node):
         self.mobile_speed_publisher = self.create_publisher(Twist, MOBILE_SPEED_TOPIC, 10)
 
     def read_marker(self):
-        """Aggregate fresh detections of the target marker."""
-        samples = []
-        mismatched_frame = None
-
-        def on_poses(msg):
-            nonlocal mismatched_frame
-            if len(msg.data) % 8:
-                return
-            source_frame = msg.layout.dim[0].label if msg.layout.dim else ""
-            if source_frame != CAMERA_FRAME:
-                mismatched_frame = source_frame or "未标记"
-                return
-            # /aruco_poses packs [x, y, z, qx, qy, qz, qw, id] for each tag.
-            for start in range(0, len(msg.data), 8):
-                *pose, marker_id = msg.data[start:start + 8]
-                if marker_id != self.marker_id or not all(map(isfinite, pose)):
-                    continue
-                try:
-                    rotation = Rotation.from_quat(pose[3:])
-                except ValueError:
-                    continue
-                samples.append((pose[:3], rotation))
-                break
-
-        subscription = self.create_subscription(Float64MultiArray, "/aruco_poses", on_poses, 1)
-        try:
-            deadline = monotonic() + TIMEOUT_SEC
-            while len(samples) < MARKER_SAMPLE_COUNT and rclpy.ok():
-                remaining = deadline - monotonic()
-                if remaining <= 0:
-                    break
-                rclpy.spin_once(self, timeout_sec=remaining)
-        finally:
-            self.destroy_subscription(subscription)
-
-        if len(samples) < MARKER_SAMPLE_COUNT:
-            if mismatched_frame is not None:
-                self.get_logger().error(f"/aruco_poses 的坐标系为 {mismatched_frame}，要求 {CAMERA_FRAME}。")
-            self.get_logger().error(
-                f"/aruco_poses 中标签 {self.marker_id} 的有效位姿只收到 "
-                f"{len(samples)}/{MARKER_SAMPLE_COUNT} 条"
-            )
-            return None
-
-        positions, rotations = zip(*samples)
-        position = np.median(positions, axis=0)
-        rotation = Rotation.concatenate(rotations).mean()
-        self.get_logger().info(f"已汇总标签 {self.marker_id} 的 {MARKER_SAMPLE_COUNT} 条有效位姿")
-        return make_pose(position, rotation)
+        return read_aruco_pose(self, self.marker_id)
 
     def marker_and_box(self, transform):
         tag_xyz = transform[:3, 3]

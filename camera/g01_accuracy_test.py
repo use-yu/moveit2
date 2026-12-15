@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""规划并执行 G01 单臂 acc 到桌面标定板中心上方 2 mm 的运动，报告实际到位误差。
+"""规划并执行 G01 单臂 acc 到桌面标定板中心上方 3 mm 的运动，报告实际到位误差。
 
 注意：
 末端坐标系和模型不重合，因为DH参数不一样显示会有错位
@@ -7,20 +7,33 @@
 先启动 MoveIt，再从项目根目录运行，例如
   python3 -m camera.g01_accuracy_test --left
   python3 -m camera.g01_accuracy_test --right
-脚本读取同目录的 g01_accuracy_calibration.json，打开指定分辨率的 RealSense 15 FPS 彩色流。
+  python3 -m camera.g01_accuracy_test --left_body
+  python3 -m camera.g01_accuracy_test --right_body
+  python3 -m camera.g01_accuracy_test --left_body --aruco
+带 _body 的模式允许腰部和升降关节参与规划。
+脚本读取同目录的 g01_accuracy_calibration.json。
+使用 --aruco 时，先单独运行 python3 aruco.py，在测试终端按回车后采集 /aruco_poses 并执行。
+默认以桌面上的标签 33 为目标，可用 --marker-id 23 切换。
+未指定 --aruco 时，打开指定分辨率的 RealSense 15 FPS 彩色流。
 启动后立即识别棋盘，在终端打印每帧 PnP 原始位姿和重投影误差。
 预览显示 Board ready 后，按一次回车开始运动求解、规划并执行。按 Esc 或 q 退出预览。
 桌面碰撞体保留在规划场景中，下一次运行会更新同名物体。
 
 
 右臂测试记录：
+棋盘原始 PnP（相机光学坐标系）XYZ (m) [-0.023206, -0.105066, 0.357615]，旋转向量 (rad) [-0.080669, 0.009677, -0.035566]，板面倾角 4.65°，重投影 RMSE 0.787 px
 棋盘原始 PnP（相机光学坐标系）XYZ (m) [-0.044871, -0.141634, 0.446441]，旋转向量 (rad) [-0.17414, 0.028497, -0.058269]，板面倾角 10.11°，
 棋盘原始 PnP（相机光学坐标系）XYZ (m) [-0.016997, 0.025846, 0.707436]，旋转向量 (rad) [-0.511422, -0.023211, -0.117447]，板面倾角 29.32°，重投影 RMSE 0.367 px
 棋盘原始 PnP（相机光学坐标系）XYZ (m) [0.011991, 0.104607, 0.776366]，旋转向量 (rad) [-0.597854, -0.007921, 0.0087]，板面倾角 34.26°，重投影 RMSE 0.340 px
+棋盘原始 PnP（相机光学坐标系）XYZ (m) [-0.020302, 0.147942, 0.786391]，旋转向量 (rad) [-1.040219, -0.010693, -0.005727]，板面倾角 59.60°，重投影 RMSE 0.533 px
+
 
 左臂测试记录：
 棋盘原始 PnP（相机光学坐标系）XYZ (m) [-0.156104, -0.013937, 0.668682]，旋转向量 (rad) [-0.419386, -0.087505, -0.430666]，板面倾角 24.35°，重投影 RMSE 0.176 px
 棋盘原始 PnP（相机光学坐标系）XYZ (m) [-0.077468, -0.091519, 0.59517]，旋转向量 (rad) [-0.409961, -0.00725, -0.078626]，板面倾角 23.49°，重投影 RMSE 0.258 px
+棋盘原始 PnP（相机光学坐标系）XYZ (m) [-0.034755, 0.063502, 0.609249]，旋转向量 (rad) [-0.860723, -0.010153, -0.000161]，板面倾角 49.32°，重投影 RMSE 0.913 px
+棋盘原始 PnP（相机光学坐标系）XYZ (m) [-0.027353, 0.142468, 0.69824]，旋转向量 (rad) [-1.048565, -0.007945, -0.00731]，板面倾角 60.08°，重投影 RMSE 0.567 px
+棋盘原始 PnP（相机光学坐标系）XYZ (m) [0.002611, -0.051161, 0.939868]，旋转向量 (rad) [-0.773479, -0.000798, -0.013933]，板面倾角 44.32°，重投影 RMSE 0.216 px
 
 """
 
@@ -51,17 +64,16 @@ from sensor_msgs.msg import JointState
 from shape_msgs.msg import SolidPrimitive
 
 from box import (
-    ARM_JOINTS, BODY_JOINTS, HEAD_JOINT, HEAD_LINK, JOINT_STATES_TOPIC,
-    MARKER_SAMPLE_COUNT, make_pose, pose_matrix, robot_state,
+    ARM_JOINTS, BODY_JOINTS, HEAD_JOINT, HEAD_LINK, JOINT_STATES_TOPIC, TORSO_JOINTS,
+    MARKER_SAMPLE_COUNT, make_pose, pose_matrix, read_aruco_pose, robot_state,
 )
-from camera.g01_handeye_calibration import ChessboardCamera, MAX_REPROJECTION_PX, PATTERN, SQUARE_M
 
 
 WORLD_FRAME = "world"
 TABLE_ID = "g01_accuracy_test_table"
 TABLE_SIZE = (2.0, 0.7, 0.01)
 TARGET_HEIGHT_M = 0.003
-JOINT_TOLERANCE = 0.0001  # rad
+JOINT_TOLERANCE = 0.0001  # 旋转关节 rad，升降关节 m
 PLAN_TIME = 10.0
 MOTION_SCALE = 0.10
 PREVIEW_MAX_FRAME_AGE_SEC = 0.25
@@ -102,6 +114,8 @@ def upward_board_normal(board, up_in_arm_base):
 
 
 def read_board(intrinsics):
+    from camera.g01_handeye_calibration import ChessboardCamera, MAX_REPROJECTION_PX, PATTERN, SQUARE_M
+
     width, height, k, distortion = intrinsics
     if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
         raise RuntimeError("标定板预览需要桌面图形会话。")
@@ -202,11 +216,14 @@ class AccuracyTest(Node):
     def __init__(self, args):
         super().__init__("g01_accuracy_test")
         self.args = args
-        prefix = args.arm[0]
+        self.group = args.group
+        self.arm, mode = self.group.split("_")
+        prefix = self.arm[0]
         self.arm_base = f"{prefix}_base_link"
         self.acc = f"{prefix}_acc"
-        self.group = f"{args.arm}_arm"
-        self.arm_joints = {name for name in ARM_JOINTS if name.startswith(prefix + "_")}
+        self.group_joints = {name for name in ARM_JOINTS if name.startswith(prefix + "_")}
+        if mode == "body":
+            self.group_joints.update(TORSO_JOINTS)
         self.fk = self.create_client(GetPositionFK, "/compute_fk")
         self.ik = self.create_client(GetPositionIK, "/compute_ik")
         self.scene = self.create_client(ApplyPlanningScene, "/apply_planning_scene")
@@ -319,8 +336,8 @@ class AccuracyTest(Node):
         if code != MoveItErrorCodes.SUCCESS:
             raise RuntimeError(f"{self.group} 的 {self.acc} 逆解请求失败，MoveIt 错误码 {code}。")
         state = response.solution.joint_state
-        solution = {name: angle for name, angle in zip(state.name, state.position) if name in self.arm_joints}
-        if set(solution) != self.arm_joints or not all(map(math.isfinite, solution.values())):
+        solution = {name: angle for name, angle in zip(state.name, state.position) if name in self.group_joints}
+        if set(solution) != self.group_joints or not all(map(math.isfinite, solution.values())):
             raise RuntimeError(f"MoveIt 返回的 {self.group} 逆解关节状态无效。")
         return solution
 
@@ -344,10 +361,10 @@ class AccuracyTest(Node):
             raise RuntimeError(f"{self.group} 已求得 {self.acc} 的无碰撞逆解，但到该关节解的路径规划失败，"
                                f"MoveIt 错误码 {code}。")
         trajectory = response.trajectory.joint_trajectory
-        if not trajectory.points or set(trajectory.joint_names) != self.arm_joints:
+        if not trajectory.points or set(trajectory.joint_names) != self.group_joints:
             raise RuntimeError(f"MoveIt 未返回完整的 {self.group} 轨迹。")
         end = dict(zip(trajectory.joint_names, trajectory.points[-1].positions))
-        if set(end) != self.arm_joints or not all(map(math.isfinite, end.values())):
+        if set(end) != self.group_joints or not all(map(math.isfinite, end.values())):
             raise RuntimeError("MoveIt 返回的轨迹终点关节状态无效。")
         return response.trajectory
 
@@ -386,9 +403,21 @@ class AccuracyTest(Node):
               f"姿态误差 {angle_deg:.4f}°。")
 
     def run(self):
-        intrinsics, (translation, quaternion, calibrated_angle) = load_camera_calibration(self.args.arm)
-        self.get_logger().info("已开始识别棋盘。预览显示 Board ready 后，按回车开始运动求解。")
-        camera_from_board = read_board(intrinsics)
+        intrinsics, (translation, quaternion, calibrated_angle) = load_camera_calibration(self.arm)
+        if self.args.aruco:
+            marker_id = self.args.marker_id
+            try:
+                input(f"请确认 aruco.py 已启动且标签 {marker_id} 位于桌面上。"
+                      "按回车采集位姿并规划执行，Ctrl+C 取消。")
+            except EOFError as error:
+                raise RuntimeError("未收到终端回车确认，取消运动。") from error
+            marker = read_aruco_pose(self, marker_id)
+            if marker is None:
+                raise RuntimeError(f"未能从 /aruco_poses 获取标签 {marker_id} 的有效位姿。")
+            camera_from_board = pose_matrix(marker)
+        else:
+            self.get_logger().info("已开始识别棋盘。预览显示 Board ready 后，按回车开始运动求解。")
+            camera_from_board = read_board(intrinsics)
         for client in (self.fk, self.scene, self.ik, self.planner):
             if not client.wait_for_service(timeout_sec=5.0):
                 raise RuntimeError(f"MoveIt 服务 {client.srv_name} 不可用。")
@@ -423,15 +452,24 @@ class AccuracyTest(Node):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    arm = parser.add_mutually_exclusive_group(required=True)
-    arm.add_argument("--left", dest="arm", action="store_const", const="left", help="规划并执行左臂")
-    arm.add_argument("--right", dest="arm", action="store_const", const="right", help="规划并执行右臂")
+    group = parser.add_mutually_exclusive_group(required=True)
+    for side, label in (("left", "左臂"), ("right", "右臂")):
+        group.add_argument(f"--{side}", dest="group", action="store_const", const=f"{side}_arm",
+                           help=f"仅规划并执行{label}")
+        group.add_argument(f"--{side}_body", dest="group", action="store_const", const=f"{side}_body",
+                           help=f"联合规划并执行{label}、腰部和升降")
+    parser.add_argument("--aruco", action="store_true", help="订阅 aruco.py 的 /aruco_poses，不启动本地相机")
+    parser.add_argument("--marker-id", type=int, help="ArUco 标签 ID（默认 33）")
     parser.add_argument("--joint-topic", default=JOINT_STATES_TOPIC, help="完整的 G01 关节状态话题")
     parser.add_argument("--table-center-offset", type=float, nargs=2, default=(0.0, 0.0), metavar=("X", "Y"),
                         help="沿标定板局部 X、Y 轴从标定板中心到桌面中心的偏移（米）")
     args, ros_args = parser.parse_known_args()
     if ros_args and ros_args[0] != "--ros-args":
         parser.error(f"未知参数 {' '.join(ros_args)}")
+    if args.marker_id is not None and not args.aruco:
+        parser.error("--marker-id 需要与 --aruco 一起使用。")
+    if args.marker_id is None:
+        args.marker_id = 33
     if not all(map(math.isfinite, args.table_center_offset)):
         parser.error("桌面中心偏移须为有限数值。")
 
