@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""规划并执行 G01 单臂 acc 到桌面标定板中心上方 3 mm 的运动，报告实际到位误差。
+"""规划并执行 G01 单臂末端到桌面标定板中心上方 3 mm 的运动，报告实际到位误差。
 
 注意：
 末端坐标系和模型不重合，因为DH参数不一样显示会有错位
@@ -10,11 +10,13 @@
   python3 -m camera.g01_accuracy_test --left_body
   python3 -m camera.g01_accuracy_test --right_body
   python3 -m camera.g01_accuracy_test --left_body --aruco
+  python3 -m camera.g01_accuracy_test --right --tag
 带 _body 的模式允许腰部和升降关节参与规划。
 脚本读取同目录的 g01_accuracy_calibration.json。
 使用 --aruco 时，先单独运行 python3 aruco.py，在测试终端按回车后采集 /aruco_poses 并执行。
 默认以桌面上的标签 33 为目标，可用 --marker-id 23 切换。
-未指定 --aruco 时，打开指定分辨率的 RealSense 15 FPS 彩色流。
+使用 --tag 时，先单独运行 python3 tag36h11.py，按回车后采集 /tag36h11_poses，默认 ID 0。
+未指定 --aruco 或 --tag 时，打开指定分辨率的 RealSense 15 FPS 彩色流。
 启动后立即识别棋盘，在终端打印每帧 PnP 原始位姿和重投影误差。
 预览显示 Board ready 后，按一次回车开始运动求解、规划并执行。按 Esc 或 q 退出预览。
 桌面碰撞体保留在规划场景中，下一次运行会更新同名物体。
@@ -35,6 +37,12 @@
 棋盘原始 PnP（相机光学坐标系）XYZ (m) [-0.027353, 0.142468, 0.69824]，旋转向量 (rad) [-1.048565, -0.007945, -0.00731]，板面倾角 60.08°，重投影 RMSE 0.567 px
 棋盘原始 PnP（相机光学坐标系）XYZ (m) [0.002611, -0.051161, 0.939868]，旋转向量 (rad) [-0.773479, -0.000798, -0.013933]，板面倾角 44.32°，重投影 RMSE 0.216 px
 
+
+tag测试：
+0.5-0.8m,45度，精度大约是1mm-3mm
+标签 0 AprilTag 原始位姿（相机光学坐标系）XYZ (m) [0.07259, 0.074195, 0.565334]，旋转向量 (rad) [-0.793515, -0.00428, -0.006181]，板面倾角 45.47°，重投影 RMSE 0.126 px
+标签 0 AprilTag 原始位姿（相机光学坐标系）XYZ (m) [0.050197, 0.155714, 0.692731]，旋转向量 (rad) [-0.787024, -0.007543, -0.007633]，板面倾角 45.10°，重投影 RMSE 0.145 px
+标签 0 AprilTag 原始位姿（相机光学坐标系）XYZ (m) [0.025543, 0.200535, 0.784854]，旋转向量 (rad) [-0.748491, 0.000722, -0.009127]，板面倾角 42.89°，重投影 RMSE 0.094 px
 """
 
 import argparse
@@ -65,7 +73,7 @@ from shape_msgs.msg import SolidPrimitive
 
 from box import (
     ARM_JOINTS, BODY_JOINTS, HEAD_JOINT, HEAD_LINK, JOINT_STATES_TOPIC, TORSO_JOINTS,
-    MARKER_SAMPLE_COUNT, make_pose, pose_matrix, read_aruco_pose, robot_state,
+    MARKER_SAMPLE_COUNT, make_pose, pose_matrix, read_marker_pose, robot_state,
 )
 
 
@@ -220,7 +228,7 @@ class AccuracyTest(Node):
         self.arm, mode = self.group.split("_")
         prefix = self.arm[0]
         self.arm_base = f"{prefix}_base_link"
-        self.acc = f"{prefix}_acc"
+        self.acc = f"{prefix}_tag"
         self.group_joints = {name for name in ARM_JOINTS if name.startswith(prefix + "_")}
         if mode == "body":
             self.group_joints.update(TORSO_JOINTS)
@@ -404,16 +412,17 @@ class AccuracyTest(Node):
 
     def run(self):
         intrinsics, (translation, quaternion, calibrated_angle) = load_camera_calibration(self.arm)
-        if self.args.aruco:
+        if self.args.aruco or self.args.tag:
+            script, topic = ("tag36h11.py", "/tag36h11_poses") if self.args.tag else ("aruco.py", "/aruco_poses")
             marker_id = self.args.marker_id
             try:
-                input(f"请确认 aruco.py 已启动且标签 {marker_id} 位于桌面上。"
+                input(f"请确认 {script} 已启动且标签 {marker_id} 位于桌面上。"
                       "按回车采集位姿并规划执行，Ctrl+C 取消。")
             except EOFError as error:
                 raise RuntimeError("未收到终端回车确认，取消运动。") from error
-            marker = read_aruco_pose(self, marker_id)
+            marker = read_marker_pose(self, marker_id, topic)
             if marker is None:
-                raise RuntimeError(f"未能从 /aruco_poses 获取标签 {marker_id} 的有效位姿。")
+                raise RuntimeError(f"未能从 {topic} 获取标签 {marker_id} 的有效位姿。")
             camera_from_board = pose_matrix(marker)
         else:
             self.get_logger().info("已开始识别棋盘。预览显示 Board ready 后，按回车开始运动求解。")
@@ -458,18 +467,22 @@ def main():
                            help=f"仅规划并执行{label}")
         group.add_argument(f"--{side}_body", dest="group", action="store_const", const=f"{side}_body",
                            help=f"联合规划并执行{label}、腰部和升降")
-    parser.add_argument("--aruco", action="store_true", help="订阅 aruco.py 的 /aruco_poses，不启动本地相机")
-    parser.add_argument("--marker-id", type=int, help="ArUco 标签 ID（默认 33）")
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--aruco", action="store_true", help="订阅 aruco.py 的 /aruco_poses，不启动本地相机")
+    source.add_argument("--tag", "--tag36h11", action="store_true", help="订阅 tag36h11.py 的 /tag36h11_poses")
+    parser.add_argument("--marker-id", type=int, help="目标标签 ID（ArUco 默认 33，tag36h11 默认 0）")
     parser.add_argument("--joint-topic", default=JOINT_STATES_TOPIC, help="完整的 G01 关节状态话题")
     parser.add_argument("--table-center-offset", type=float, nargs=2, default=(0.0, 0.0), metavar=("X", "Y"),
                         help="沿标定板局部 X、Y 轴从标定板中心到桌面中心的偏移（米）")
     args, ros_args = parser.parse_known_args()
     if ros_args and ros_args[0] != "--ros-args":
         parser.error(f"未知参数 {' '.join(ros_args)}")
-    if args.marker_id is not None and not args.aruco:
-        parser.error("--marker-id 需要与 --aruco 一起使用。")
+    if args.marker_id is not None and not (args.aruco or args.tag):
+        parser.error("--marker-id 需要与 --aruco 或 --tag 一起使用。")
     if args.marker_id is None:
-        args.marker_id = 33
+        args.marker_id = 0 if args.tag else 33
+    if args.tag and not 0 <= args.marker_id <= 586:
+        parser.error("tag36h11 编号须为 0~586")
     if not all(map(math.isfinite, args.table_center_offset)):
         parser.error("桌面中心偏移须为有限数值。")
 

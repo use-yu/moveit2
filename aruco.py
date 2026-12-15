@@ -7,7 +7,7 @@ RealSense + ArUco + ROS 2 位姿识别。
 
 固定相机和标签后运行 python3 aruco.py --test，连续采集 500 帧并按标签统计稳定性。
 
-标签 33 稳定性（相机光学坐标系）
+标签 33 60mm
 识别成功 500/500 帧（100.0%），失败 0 帧。
 重投影 RMSE（px）均值 0.335，最大 0.420。
 板中心坐标（mm）       均值     样本标准差     峰峰值
@@ -17,7 +17,15 @@ RealSense + ArUco + ROS 2 位姿识别。
 板中心偏移（mm） RMS 0.649，最大 4.734。
 姿态角偏差（°） RMS 0.109，最大 0.304。
 
-
+标签 33 5mm
+重投影 RMSE（px）均值 0.029，最大 0.127。
+板中心坐标（mm）       均值     样本标准差     峰峰值
+           X       71.595        0.079        0.612
+           Y      103.264        0.103        0.939
+           Z      812.260        0.818        7.261
+板中心偏移（mm） RMS 0.828，最大 5.400。
+姿态角偏差（°） RMS 0.076，最大 0.451。
+板面倾角（°）均值 43.816，样本标准差 0.062，峰峰值 0.592。
 """
 import argparse
 from collections import Counter
@@ -37,8 +45,8 @@ CAMERA_FRAME = "camera_color_optical_frame"
 CALIBRATION_FILE = Path(__file__).resolve().parent / "camera" / "g01_accuracy_calibration.json"
 COLOR_WIDTH, COLOR_HEIGHT, FPS = 1920, 1080, 15
 TEST_FRAMES = 500
-TARGET_IDS = {23, 33}
-MARKER_LENGTH = 0.06  # m
+TARGET_IDS = {33}
+MARKER_LENGTH = 0.05 # m
 # 与检测顺序一致，从左上角起顺时针，原点在标签中心。
 OBJECT_POINTS = MARKER_LENGTH / 2 * np.array([
     [-1, 1, 0], [1, 1, 0], [1, -1, 0], [-1, -1, 0],

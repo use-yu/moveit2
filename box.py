@@ -492,6 +492,10 @@ def merge_dual_arm_cartesian_trajectories(
 
 
 def read_aruco_pose(node, target_id):
+    return read_marker_pose(node, target_id, "/aruco_poses")
+
+
+def read_marker_pose(node, target_id, topic):
     """Aggregate fresh detections of the target marker."""
     samples = []
     mismatched_frame = None
@@ -504,7 +508,7 @@ def read_aruco_pose(node, target_id):
         if source_frame != CAMERA_FRAME:
             mismatched_frame = source_frame or "未标记"
             return
-        # /aruco_poses packs [x, y, z, qx, qy, qz, qw, id] for each tag.
+        # Both marker topics pack [x, y, z, qx, qy, qz, qw, id] for each tag.
         for start in range(0, len(msg.data), 8):
             *pose, marker_id = msg.data[start:start + 8]
             if marker_id != target_id or not all(map(isfinite, pose)):
@@ -516,7 +520,7 @@ def read_aruco_pose(node, target_id):
             samples.append((pose[:3], rotation))
             break
 
-    subscription = node.create_subscription(Float64MultiArray, "/aruco_poses", on_poses, 1)
+    subscription = node.create_subscription(Float64MultiArray, topic, on_poses, 1)
     try:
         deadline = monotonic() + TIMEOUT_SEC
         while len(samples) < MARKER_SAMPLE_COUNT and rclpy.ok():
@@ -529,9 +533,9 @@ def read_aruco_pose(node, target_id):
 
     if len(samples) < MARKER_SAMPLE_COUNT:
         if mismatched_frame is not None:
-            node.get_logger().error(f"/aruco_poses 的坐标系为 {mismatched_frame}，要求 {CAMERA_FRAME}。")
+            node.get_logger().error(f"{topic} 的坐标系为 {mismatched_frame}，要求 {CAMERA_FRAME}。")
         node.get_logger().error(
-            f"/aruco_poses 中标签 {target_id} 的有效位姿只收到 "
+            f"{topic} 中标签 {target_id} 的有效位姿只收到 "
             f"{len(samples)}/{MARKER_SAMPLE_COUNT} 条"
         )
         return None
@@ -539,7 +543,7 @@ def read_aruco_pose(node, target_id):
     positions, rotations = zip(*samples)
     position = np.median(positions, axis=0)
     rotation = Rotation.concatenate(rotations).mean()
-    node.get_logger().info(f"已汇总标签 {target_id} 的 {MARKER_SAMPLE_COUNT} 条有效位姿")
+    node.get_logger().info(f"已从 {topic} 汇总标签 {target_id} 的 {MARKER_SAMPLE_COUNT} 条有效位姿")
     return make_pose(position, rotation)
 
 
