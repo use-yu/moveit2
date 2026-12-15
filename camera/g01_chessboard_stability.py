@@ -2,7 +2,15 @@
 # 功能：连续采集 500 帧 RealSense 彩色图像，逐帧识别棋盘标定板并解算板中心位姿。
 # 实时显示相机画面、识别角点和采集进度。位姿不做跨帧滤波或重投影误差筛选，统计结果打印到终端。
 # 用法：固定相机和标定板后运行 python3 camera/g01_chessboard_stability.py。
-
+"""
+重投影 RMSE（px）均值 0.154，最大 0.163。
+板中心坐标（mm）       均值     样本标准差     峰峰值
+           X       51.364        0.028        0.125
+           Y       -7.385        0.003        0.021
+           Z      800.195        0.038        0.259
+板中心偏移（mm） RMS 0.047，最大 0.212。
+姿态角偏差（°） RMS 0.005，最大 0.017。
+"""
 import argparse
 from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor
