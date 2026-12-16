@@ -38,6 +38,7 @@ from time import monotonic
 
 import numpy as np
 import rclpy
+import yaml
 from action_msgs.msg import GoalStatus
 from builtin_interfaces.msg import Duration
 from geometry_msgs.msg import Point, Pose, PoseStamped, Quaternion, TransformStamped, Twist, Vector3
@@ -95,7 +96,9 @@ MARKER_SAMPLE_COUNT = 10
 MARKER_FROM_POS_X_M = 0.0615
 MARKER_FROM_POS_Y_M = 0.296
 MARKER_FROM_POS_Z_M = 0.393
-BOX_RPY_DEG = (0.0, -4.0, 0.0)  # 箱体相对二维码绕局部 X、Y、Z 轴的旋转
+
+# 黑：根据实际末端到抓取点的距离调整
+BOX_RPY_DEG = (0.2, -2.5, -0.5)  # 箱体相对二维码绕局部 X、Y、Z 轴的旋转
 
 # 二维码中心指向箱体中心的向量，用箱体局部坐标表示，由上面的贴标位置计算。
 MARKER_TO_CENTER_M = (
@@ -143,7 +146,7 @@ PLAN_TIME_SEC = 10.0
 IK_TIMEOUT_SEC = 0.005
 SVC_COMPUTE_IK = "compute_ik"
 SVC_CARTESIAN_PATH = "compute_cartesian_path"
-UNLOAD_PLACE_JOINT_SPEED = 0.3
+ARM_SPEED_SCALE = 0.3  # 所有抱箱和返程阶段共用的速度缩放系数
 UNLOAD_PLACE_POSITION_TOLERANCE = 0.001
 UNLOAD_PLACE_ORIENTATION_TOLERANCE = math.radians(0.1)
 UNLOAD_PLACE_ARM_IK_ATTEMPTS = 200
@@ -165,7 +168,6 @@ ARM_JOINT_LIMITS_BY_INDEX = {
     5: (-3.14, 3.14),
     6: (-3.14, 3.14),
 }
-UNLOAD_PLACE_CARTESIAN_SPEED = 0.3
 UNLOAD_SYNC_SAMPLE_PERIOD = 0.01
 UNLOAD_PLACE_SELF_COLLISION_SAMPLE_PERIOD = 0.02
 CART_EEF_STEP = 0.005
@@ -185,13 +187,6 @@ MOBILE_SPEED_DURATION_SEC = 6
 MOBILE_SPEED_RATE_HZ = 10
 POST_RELEASE_LOWER_M = 0.03
 SPREAD_M = 0.10
-RETREAT_CARTESIAN_SPEED = 0.6
-RETREAT_LABEL = "双臂后退"
-LOWER_LABEL = "双臂下降"
-BOX_TRANSFER_CARTESIAN_SPEEDS = {
-    RETREAT_LABEL: RETREAT_CARTESIAN_SPEED,
-    LOWER_LABEL: 0.5,
-}
 CARTESIAN_STEP_M = CART_EEF_STEP
 COLLISION_CHECK_STEP_RAD = 0.025
 COLLISION_CHECK_STEP_M = 0.005
@@ -199,12 +194,8 @@ SYNC_TRANSLATION_TOLERANCE_M = 0.01
 MOVEIT_START_TOLERANCE = 0.01
 FOLLOWER_JOINT_STEP_RAD = 0.12
 CONTROLLER_PERIOD_SEC = 0.01
-# Conservative velocity and acceleration caps from the G01 joint limits.
-ARM_PATH_LIMIT = 3.14
-TORSO_PATH_LIMITS = {
-    "body_joint1": 0.1,
-    "body_joint2": 0.3,
-}
+JOINT_LIMITS_FILE = Path(__file__).resolve().parent / "g01_moveit_config/config/joint_limits.yaml"
+SHARED_PATH_JOINTS = TORSO_JOINTS + ARM_JOINTS
 TIMEOUT_SEC = 3.0
 GREEN = "\033[32m"
 RESET = "\033[0m"
@@ -305,9 +296,34 @@ def collision_step_sizes(names):
     ])
 
 
-def time_shared_body_path(times, positions, speed_scale=UNLOAD_PLACE_CARTESIAN_SPEED):
+def load_path_limits(path):
+    """按联动轨迹的关节顺序读取 MoveIt 速度和加速度上限。"""
+    config = yaml.safe_load(path.read_text(encoding="utf-8"))
+    joints = config.get("joint_limits") if isinstance(config, Mapping) else None
+    if not isinstance(joints, Mapping):
+        raise ValueError(f"{path} 缺少有效的 joint_limits 配置")
+
+    def limits_for(kind):
+        values = []
+        for name in SHARED_PATH_JOINTS:
+            joint = joints.get(name)
+            if not isinstance(joint, Mapping) or joint.get(f"has_{kind}_limits") is not True:
+                raise ValueError(f"{path} 未配置或未启用 {name} 的 {kind} 限制")
+            value = joint.get(f"max_{kind}")
+            if type(value) not in (int, float) or not isfinite(value) or value <= 0:
+                raise ValueError(f"{path} 中 {name}.max_{kind} 必须为有限正数")
+            values.append(value)
+        return np.array(values, dtype=float)
+
+    return limits_for("velocity"), limits_for("acceleration")
+
+
+PATH_VELOCITY_LIMITS, PATH_ACCELERATION_LIMITS = load_path_limits(JOINT_LIMITS_FILE)
+
+
+def time_shared_body_path(times, positions, speed_scale=ARM_SPEED_SCALE):
     """Fit a smooth joint path and time it for the G01 10 ms torso controllers."""
-    names = TORSO_JOINTS + ARM_JOINTS
+    names = SHARED_PATH_JOINTS
     times = np.asarray(times, dtype=float)
     positions = np.asarray(positions, dtype=float)
     slopes = PchipInterpolator(times, positions).derivative()(times)
@@ -325,8 +341,10 @@ def time_shared_body_path(times, positions, speed_scale=UNLOAD_PLACE_CARTESIAN_S
         np.abs((3 * a * extrema + 2 * b) * extrema + c),
     ])
     acceleration = np.maximum(np.abs(2 * b), np.abs(6 * a * span + 2 * b))
-    limits = speed_scale * np.array([TORSO_PATH_LIMITS.get(name, ARM_PATH_LIMIT) for name in names])
-    scale = max(1.0, float(np.max(velocity / limits)), float(np.sqrt(np.max(acceleration / limits))))
+    velocity_limits = speed_scale * PATH_VELOCITY_LIMITS
+    acceleration_limits = speed_scale * PATH_ACCELERATION_LIMITS
+    scale = max(1.0, float(np.max(velocity / velocity_limits)),
+                float(np.sqrt(np.max(acceleration / acceleration_limits))))
     sample_count = ceil(times[-1] * scale / CONTROLLER_PERIOD_SEC)
     trajectory = RobotTrajectory()
     trajectory.joint_trajectory.header.frame_id = SCENE_FRAME
@@ -723,6 +741,18 @@ class BoxNode(Node):
                 f"箱体四元数 xyzw ({q.x:.4f}, {q.y:.4f}, {q.z:.4f}, {q.w:.4f}){RESET}"
             )
 
+        # 旋转矩阵的每一列是二维码对应正轴在基坐标系中的单位向量。
+        marker_pose = poses[SCENE_FRAME][0]
+        axes = pose_rotation(marker_pose).as_matrix()
+        print(f"[{SCENE_FRAME}] {self.tag_frame} 二维码各轴实际指向")
+        print("二维码坐标轴 | 接近基坐标系方向 | 偏差")
+        for axis, direction in zip("XYZ", axes.T):
+            index = np.argmax(np.abs(direction))
+            component = direction[index]
+            nearest = ("+" if component >= 0 else "-") + "XYZ"[index]
+            angle = math.degrees(math.acos(min(1.0, abs(component))))
+            print(f"     +{axis}      |        {nearest}        | {angle:.2f}°")
+
         if self.apply_box(*poses[SCENE_FRAME], grasp_boxes):
             if self.box_marker_pub.get_subscription_count() == 0:
                 self.get_logger().warning(
@@ -1011,8 +1041,8 @@ class BoxNode(Node):
         plan.goal_constraints = [make_joint_constraints(group, {name: target[name] for name in names})]
         plan.num_planning_attempts = 50
         plan.allowed_planning_time = PLAN_TIME_SEC
-        plan.max_velocity_scaling_factor = UNLOAD_PLACE_JOINT_SPEED
-        plan.max_acceleration_scaling_factor = UNLOAD_PLACE_JOINT_SPEED
+        plan.max_velocity_scaling_factor = ARM_SPEED_SCALE
+        plan.max_acceleration_scaling_factor = ARM_SPEED_SCALE
         send_future = self.plan_client.send_goal_async(goal)
         if not self._spin_until(send_future, 15.0) or not send_future.result().accepted:
             log.error("move_action 目标被拒绝或超时")
@@ -1055,7 +1085,7 @@ class BoxNode(Node):
         link: str,
         end_pose: Pose,
         *,
-        speed_scale: float = 0.2,
+        speed_scale: float = ARM_SPEED_SCALE,
         avoid_collisions: bool = True,
         eef_step: float = CART_EEF_STEP,
         min_fraction: float = CART_MIN_FRACTION,
@@ -1200,7 +1230,7 @@ class BoxNode(Node):
 
         return trajectory
 
-    def plan_cartesian(self, start, targets, cache=None, *, speed_scale=UNLOAD_PLACE_CARTESIAN_SPEED):
+    def plan_cartesian(self, start, targets, cache=None, *, speed_scale=ARM_SPEED_SCALE):
         paths = []
         for group, link, frame, _ in ARMS:
             names = [name for name in ARM_JOINTS if name.startswith(link[0] + "_")]
@@ -1305,7 +1335,7 @@ class BoxNode(Node):
         return time_shared_body_path(times, positions, speed_scale)
 
     def cartesian_candidates(self, start, starts, targets, synchronized=False, cache=None,
-                             *, speed_scale=UNLOAD_PLACE_CARTESIAN_SPEED):
+                             *, speed_scale=ARM_SPEED_SCALE):
         path = self.plan_cartesian(start, targets, cache, speed_scale=speed_scale)
         if path is not None and self.validate_path(path, start, (starts, targets), synchronized):
             yield path
@@ -1476,8 +1506,8 @@ class BoxNode(Node):
         )
         return (
             ("双臂抬升 15 cm", ((0.0, 0.0, LIFT_M),) * len(ARMS)),
-            (f"{RETREAT_LABEL} {retract * 100:.1f} cm", ((-retract, 0.0, 0.0),) * len(ARMS)),
-            (f"{LOWER_LABEL} {lower * 100:.1f} cm", ((0.0, 0.0, -lower),) * len(ARMS)),
+            (f"双臂后退 {retract * 100:.1f} cm", ((-retract, 0.0, 0.0),) * len(ARMS)),
+            (f"双臂下降 {lower * 100:.1f} cm", ((0.0, 0.0, -lower),) * len(ARMS)),
             (f"双臂再下降 {POST_RELEASE_LOWER_M * 100:g} cm",
              ((0.0, 0.0, -POST_RELEASE_LOWER_M),) * len(ARMS)),
             ("双臂张开 10 cm", ((0.0, SPREAD_M, 0.0), (0.0, -SPREAD_M, 0.0))),
@@ -1491,9 +1521,7 @@ class BoxNode(Node):
             frame: shifted_pose(starts[frame], offset)
             for (_, _, frame, _), offset in zip(ARMS, offsets)
         }
-        stage_label = label.split(" ", 1)[0]
-        speed_scale = BOX_TRANSFER_CARTESIAN_SPEEDS.get(stage_label, UNLOAD_PLACE_CARTESIAN_SPEED)
-        for trajectory in self.cartesian_candidates(start, starts, targets, synchronized=True, speed_scale=speed_scale):
+        for trajectory in self.cartesian_candidates(start, starts, targets, synchronized=True):
             endpoint = trajectory_state(start, trajectory, -1)
             rest = self.plan_box_transfers(endpoint, targets, moves[1:])
             if rest is not None:

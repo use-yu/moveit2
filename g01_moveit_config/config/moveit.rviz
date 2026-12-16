@@ -14,7 +14,7 @@ Panels:
         - /MarkerArray1
         - /MarkerArray1/Topic1
       Splitter Ratio: 0.5
-    Tree Height: 239
+    Tree Height: 312
   - Class: rviz_common/Help
     Name: Help
   - Class: rviz_common/Views
@@ -172,11 +172,6 @@ Visualization Manager:
             Alpha: 1
             Show Axes: false
             Show Trail: false
-          l_ban:
-            Alpha: 1
-            Show Axes: false
-            Show Trail: false
-            Value: true
           l_base_link:
             Alpha: 1
             Show Axes: false
@@ -208,11 +203,6 @@ Visualization Manager:
             Alpha: 1
             Show Axes: false
             Show Trail: false
-          r_ban:
-            Alpha: 1
-            Show Axes: false
-            Show Trail: false
-            Value: true
           r_base_link:
             Alpha: 1
             Show Axes: false
@@ -378,11 +368,6 @@ Visualization Manager:
             Alpha: 1
             Show Axes: false
             Show Trail: false
-          l_ban:
-            Alpha: 1
-            Show Axes: false
-            Show Trail: false
-            Value: true
           l_base_link:
             Alpha: 1
             Show Axes: false
@@ -414,11 +399,6 @@ Visualization Manager:
             Alpha: 1
             Show Axes: false
             Show Trail: false
-          r_ban:
-            Alpha: 1
-            Show Axes: false
-            Show Trail: false
-            Value: true
           r_base_link:
             Alpha: 1
             Show Axes: false
@@ -561,11 +541,6 @@ Visualization Manager:
           Alpha: 1
           Show Axes: false
           Show Trail: false
-        l_ban:
-          Alpha: 1
-          Show Axes: false
-          Show Trail: false
-          Value: true
         l_base_link:
           Alpha: 1
           Show Axes: false
@@ -597,11 +572,6 @@ Visualization Manager:
           Alpha: 1
           Show Axes: false
           Show Trail: false
-        r_ban:
-          Alpha: 1
-          Show Axes: false
-          Show Trail: false
-          Value: true
         r_base_link:
           Alpha: 1
           Show Axes: false
@@ -678,8 +648,6 @@ Visualization Manager:
           Value: true
         l_acc:
           Value: true
-        l_ban:
-          Value: true
         l_base_link:
           Value: false
         l_box:
@@ -695,8 +663,6 @@ Visualization Manager:
         r_JZ:
           Value: false
         r_acc:
-          Value: false
-        r_ban:
           Value: false
         r_base_link:
           Value: false
@@ -739,8 +705,6 @@ Visualization Manager:
                                       {}
                                     l_tag:
                                       {}
-                                  l_ban:
-                                    {}
                                   l_tool:
                                     {}
                     r_base_link:
@@ -757,8 +721,6 @@ Visualization Manager:
                                       {}
                                     r_tag:
                                       {}
-                                  r_ban:
-                                    {}
                                   r_tool:
                                     {}
                 aruco_0:
@@ -812,30 +774,30 @@ Visualization Manager:
   Views:
     Current:
       Class: rviz_default_plugins/Orbit
-      Distance: 1.9092079401016235
+      Distance: 3.3727917671203613
       Enable Stereo Rendering:
         Stereo Eye Separation: 0.05999999865889549
         Stereo Focal Distance: 1
         Swap Stereo Eyes: false
         Value: false
       Focal Point:
-        X: 0.7173618078231812
-        Y: -0.4587689936161041
-        Z: 1.1485388278961182
+        X: 0.24041558802127838
+        Y: 0.12699081003665924
+        Z: 0.5233075022697449
       Focal Shape Fixed Size: false
       Focal Shape Size: 0.05000000074505806
       Invert Z Axis: false
       Name: Current View
       Near Clip Distance: 0.009999999776482582
-      Pitch: 0.0752018466591835
+      Pitch: 1.5697963237762451
       Target Frame: world
       Value: Orbit (rviz_default_plugins)
-      Yaw: 4.797316074371338
+      Yaw: 3.1773133277893066
     Saved: ~
 Window Geometry:
   Displays:
     collapsed: false
-  Height: 751
+  Height: 947
   Help:
     collapsed: false
   Hide Left Dock: false
@@ -844,9 +806,9 @@ Window Geometry:
     collapsed: false
   MotionPlanning - Trajectory Slider:
     collapsed: false
-  QMainWindow State: 000000ff00000000fd0000000100000000000002b400000299fc0200000005fb00000044004d006f00740069006f006e0050006c0061006e006e0069006e00670020002d0020005400720061006a006500630074006f0072007900200053006c00690064006500720000000000ffffffff0000003f00fffffffb000000100044006900730070006c006100790073010000003b0000012a000000c700fffffffb0000001c004d006f00740069006f006e0050006c0061006e006e0069006e0067010000016b000001690000016900fffffffb0000000800480065006c0070000000029a0000006e0000006e00fffffffb0000000a00560069006500770073000000043c00000109000000a000ffffff000002b10000029900000004000000040000000800000008fc0000000100000002000000010000000a0054006f006f006c00730100000000ffffffff0000000000000000
+  QMainWindow State: 000000ff00000000fd0000000100000000000002b40000035dfc0200000005fb00000044004d006f00740069006f006e0050006c0061006e006e0069006e00670020002d0020005400720061006a006500630074006f0072007900200053006c00690064006500720000000000ffffffff0000003f00fffffffb000000100044006900730070006c006100790073010000003b00000173000000c700fffffffb0000001c004d006f00740069006f006e0050006c0061006e006e0069006e006701000001b4000001e40000016900fffffffb0000000800480065006c0070000000029a0000006e0000006e00fffffffb0000000a00560069006500770073000000043c00000109000000a000ffffff000002b10000035d00000004000000040000000800000008fc0000000100000002000000010000000a0054006f006f006c00730100000000ffffffff0000000000000000
   Views:
     collapsed: false
   Width: 1387
-  X: 51
-  Y: 270
+  X: -265
+  Y: 579

@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
 """
+实际测试相同尺寸AprilTag识别稳定性大于aruco
+注意不能贴透明胶带，反光，贴在平面上
+
 使用 AprilTag 3 检测 RealSense 彩色画面中的 tag36h11_0_50mm，发布 /tag36h11_poses。
 依赖 Python 绑定 pupil-apriltags，检测和位姿解算由 AprilTag 3 的 C 库完成。
 python3 tag36h11.py 实时显示，按 Q 或 Esc 退出。

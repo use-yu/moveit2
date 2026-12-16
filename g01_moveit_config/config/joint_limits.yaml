@@ -44,61 +44,61 @@ joint_limits:
     max_acceleration: 0.3
   l_arm_joint1:
     has_velocity_limits: true
-    max_velocity: 3.14
+    max_velocity: 1.57
     has_acceleration_limits: true
-    max_acceleration: 3.14
+    max_acceleration: 1.57
   l_arm_joint2:
     has_velocity_limits: true
-    max_velocity: 3.14
+    max_velocity: 1.57
     has_acceleration_limits: true
-    max_acceleration: 3.14
+    max_acceleration: 1.57
   l_arm_joint3:
     has_velocity_limits: true
-    max_velocity: 3.14
+    max_velocity: 1.57
     has_acceleration_limits: true
-    max_acceleration: 3.14
+    max_acceleration: 1.57
   l_arm_joint4:
     has_velocity_limits: true
-    max_velocity: 3.89
+    max_velocity: 1.57
     has_acceleration_limits: true
-    max_acceleration: 3.89
+    max_acceleration: 1.57
   l_arm_joint5:
     has_velocity_limits: true
-    max_velocity: 3.89
+    max_velocity: 1.57
     has_acceleration_limits: true
-    max_acceleration: 3.89
+    max_acceleration: 1.57
   l_arm_joint6:
     has_velocity_limits: true
-    max_velocity: 3.89
+    max_velocity: 1.57
     has_acceleration_limits: true
-    max_acceleration: 3.89
+    max_acceleration: 1.57
   r_arm_joint1:
     has_velocity_limits: true
-    max_velocity: 3.14
+    max_velocity: 1.57
     has_acceleration_limits: true
-    max_acceleration: 3.14
+    max_acceleration: 1.57
   r_arm_joint2:
     has_velocity_limits: true
-    max_velocity: 3.14
+    max_velocity: 1.57
     has_acceleration_limits: true
-    max_acceleration: 3.14
+    max_acceleration: 1.57
   r_arm_joint3:
     has_velocity_limits: true
-    max_velocity: 3.14
+    max_velocity: 1.57
     has_acceleration_limits: true
-    max_acceleration: 3.14
+    max_acceleration: 1.57
   r_arm_joint4:
     has_velocity_limits: true
-    max_velocity: 3.89
+    max_velocity: 1.57
     has_acceleration_limits: true
-    max_acceleration: 3.89
+    max_acceleration: 1.57
   r_arm_joint5:
     has_velocity_limits: true
-    max_velocity: 3.89
+    max_velocity: 1.57
     has_acceleration_limits: true
-    max_acceleration: 3.89
+    max_acceleration: 1.57
   r_arm_joint6:
     has_velocity_limits: true
-    max_velocity: 3.89
+    max_velocity: 1.57
     has_acceleration_limits: true
-    max_acceleration: 3.89
+    max_acceleration: 1.57
