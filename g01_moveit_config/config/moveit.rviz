@@ -14,7 +14,7 @@ Panels:
         - /MarkerArray1
         - /MarkerArray1/Topic1
       Splitter Ratio: 0.5
-    Tree Height: 456
+    Tree Height: 239
   - Class: rviz_common/Help
     Name: Help
   - Class: rviz_common/Views
@@ -186,6 +186,10 @@ Visualization Manager:
             Alpha: 1
             Show Axes: false
             Show Trail: false
+          l_tag:
+            Alpha: 1
+            Show Axes: false
+            Show Trail: false
           l_tool:
             Alpha: 1
             Show Axes: false
@@ -215,6 +219,10 @@ Visualization Manager:
             Show Trail: false
             Value: true
           r_box:
+            Alpha: 1
+            Show Axes: false
+            Show Trail: false
+          r_tag:
             Alpha: 1
             Show Axes: false
             Show Trail: false
@@ -384,6 +392,10 @@ Visualization Manager:
             Alpha: 1
             Show Axes: false
             Show Trail: false
+          l_tag:
+            Alpha: 1
+            Show Axes: false
+            Show Trail: false
           l_tool:
             Alpha: 1
             Show Axes: false
@@ -413,6 +425,10 @@ Visualization Manager:
             Show Trail: false
             Value: true
           r_box:
+            Alpha: 1
+            Show Axes: false
+            Show Trail: false
+          r_tag:
             Alpha: 1
             Show Axes: false
             Show Trail: false
@@ -559,6 +575,10 @@ Visualization Manager:
           Alpha: 1
           Show Axes: false
           Show Trail: false
+        l_tag:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
         l_tool:
           Alpha: 1
           Show Axes: false
@@ -588,6 +608,10 @@ Visualization Manager:
           Show Trail: false
           Value: true
         r_box:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+        r_tag:
           Alpha: 1
           Show Axes: false
           Show Trail: false
@@ -640,6 +664,8 @@ Visualization Manager:
           Value: false
         YB:
           Value: false
+        aruco_0:
+          Value: true
         base_footprint:
           Value: false
         base_x_link:
@@ -658,25 +684,33 @@ Visualization Manager:
           Value: false
         l_box:
           Value: false
+        l_box_grasp:
+          Value: true
+        l_tag:
+          Value: true
         l_tool:
           Value: false
         moveit_base_link:
           Value: true
         r_JZ:
-          Value: true
+          Value: false
         r_acc:
-          Value: true
+          Value: false
         r_ban:
-          Value: true
+          Value: false
         r_base_link:
           Value: false
         r_box:
+          Value: true
+        r_box_grasp:
+          Value: true
+        r_tag:
           Value: false
         r_tool:
           Value: false
         world:
           Value: false
-      Marker Scale: 0.10000000149011612
+      Marker Scale: 1
       Name: TF
       Show Arrows: true
       Show Axes: true
@@ -703,6 +737,8 @@ Visualization Manager:
                                       {}
                                     l_box:
                                       {}
+                                    l_tag:
+                                      {}
                                   l_ban:
                                     {}
                                   l_tool:
@@ -719,10 +755,18 @@ Visualization Manager:
                                       {}
                                     r_box:
                                       {}
+                                    r_tag:
+                                      {}
                                   r_ban:
                                     {}
                                   r_tool:
                                     {}
+                aruco_0:
+                  {}
+                l_box_grasp:
+                  {}
+                r_box_grasp:
+                  {}
       Update Interval: 0
       Value: true
     - Class: rviz_default_plugins/Marker
@@ -739,7 +783,7 @@ Visualization Manager:
         Value: /g01_pose_cylinder
       Value: true
     - Class: rviz_default_plugins/MarkerArray
-      Enabled: true
+      Enabled: false
       Name: MarkerArray
       Namespaces:
         {}
@@ -748,8 +792,8 @@ Visualization Manager:
         Durability Policy: Transient Local
         History Policy: Keep Last
         Reliability Policy: Reliable
-        Value: /table_coordinate_system
-      Value: true
+        Value: /g01_box_regions
+      Value: false
   Enabled: true
   Global Options:
     Background Color: 48; 48; 48
@@ -768,30 +812,30 @@ Visualization Manager:
   Views:
     Current:
       Class: rviz_default_plugins/Orbit
-      Distance: 1.0655815601348877
+      Distance: 1.9092079401016235
       Enable Stereo Rendering:
         Stereo Eye Separation: 0.05999999865889549
         Stereo Focal Distance: 1
         Swap Stereo Eyes: false
         Value: false
       Focal Point:
-        X: 0.5307286381721497
-        Y: -0.08349256962537766
-        Z: 0.7767101526260376
+        X: 0.7173618078231812
+        Y: -0.4587689936161041
+        Z: 1.1485388278961182
       Focal Shape Fixed Size: false
       Focal Shape Size: 0.05000000074505806
       Invert Z Axis: false
       Name: Current View
       Near Clip Distance: 0.009999999776482582
-      Pitch: -0.1152031421661377
+      Pitch: 0.0752018466591835
       Target Frame: world
       Value: Orbit (rviz_default_plugins)
-      Yaw: 2.0872950553894043
+      Yaw: 4.797316074371338
     Saved: ~
 Window Geometry:
   Displays:
     collapsed: false
-  Height: 1016
+  Height: 751
   Help:
     collapsed: false
   Hide Left Dock: false
@@ -800,9 +844,9 @@ Window Geometry:
     collapsed: false
   MotionPlanning - Trajectory Slider:
     collapsed: false
-  QMainWindow State: 000000ff00000000fd0000000100000000000002b4000003a2fc0200000005fb00000044004d006f00740069006f006e0050006c0061006e006e0069006e00670020002d0020005400720061006a006500630074006f0072007900200053006c00690064006500720000000000ffffffff0000003f00fffffffb000000100044006900730070006c006100790073010000003b00000203000000c700fffffffb0000001c004d006f00740069006f006e0050006c0061006e006e0069006e00670100000244000001990000016900fffffffb0000000800480065006c0070000000029a0000006e0000006e00fffffffb0000000a00560069006500770073000000043c00000109000000a000ffffff00000480000003a200000004000000040000000800000008fc0000000100000002000000010000000a0054006f006f006c00730100000000ffffffff0000000000000000
+  QMainWindow State: 000000ff00000000fd0000000100000000000002b400000299fc0200000005fb00000044004d006f00740069006f006e0050006c0061006e006e0069006e00670020002d0020005400720061006a006500630074006f0072007900200053006c00690064006500720000000000ffffffff0000003f00fffffffb000000100044006900730070006c006100790073010000003b0000012a000000c700fffffffb0000001c004d006f00740069006f006e0050006c0061006e006e0069006e0067010000016b000001690000016900fffffffb0000000800480065006c0070000000029a0000006e0000006e00fffffffb0000000a00560069006500770073000000043c00000109000000a000ffffff000002b10000029900000004000000040000000800000008fc0000000100000002000000010000000a0054006f006f006c00730100000000ffffffff0000000000000000
   Views:
     collapsed: false
-  Width: 1850
-  X: 70
-  Y: 27
+  Width: 1387
+  X: 51
+  Y: 270
