@@ -1,20 +1,25 @@
-# 测试箱子姿态：
-# ros2 run tf2_ros tf2_echo moveit_base_link aruco_33
-# [moveit_base_link] 标签 33 xyz (m) (0.6488, 0.0067, 0.7318)，
-# 箱中心 xyz (m) (0.8303, 0.0077, 0.7340)，
-# 箱体四元数 xyzw (-0.4970, 0.4978, 0.4997, -0.5054)
-
-# [moveit_base_link] 标签 33 xyz (m) (0.5158, -0.0323, 0.6835)，箱中心 xyz (m) (0.6939, -0.0314, 0.6486)，箱体四元数 xyzw (-0.4437, 0.4428, 0.5487, -0.5532)
-# [SJ] 标签 33 xyz (m) (0.6118, -0.0323, 0.4295)，箱中心 xyz (m) (0.7899, -0.0314, 0.3946)，箱体四元数 xyzw (-0.4437, 0.4428, 0.5487, -0.5532)
-# [YB] 标签 33 xyz (m) (-0.6436, -0.0658, 0.0850)，箱中心 xyz (m) (-0.8251, -0.0593, 0.0859)，箱体四元数 xyzw (-0.0063, -0.7089, 0.0034, -0.7053)
-# head 0.75
-
 #!/usr/bin/env python3
+"""根据标签定位箱体，发布抓取 TF，并通过 MoveIt 规划和执行双臂抱箱动作。
+
+启动前先运行 MoveIt，并在当前终端加载 ROS 2 和工作空间环境：
+  source /opt/ros/humble/setup.bash
+  source /home/ws_moveit/install/setup.bash
+  cd /home/ws_moveit/src
+
+实际识别（需有 /tag36h11_poses 数据，默认标签 ID 为 0）：
+  python3 box.py --interactive
+仿真（请先启动 MoveIt 仿真环境，--sim 仅替换视觉数据，仍会执行运动）：
+  python3 box.py --sim --interactive
+
+菜单：1 识别并添加箱体，2 规划并执行抱箱，3 添加后墙，0 清除障碍物，q 退出。
+--interactive 会在抱箱、底盘移动和返程动作前等待回车确认。
+
+输入 1 后，在另一终端查看实际标签坐标：
+  ros2 run tf2_ros tf2_echo moveit_base_link aruco_0
+
+胸板节点启动命令：
+  ros2 run pkg_driver_control_v2 chest_board_node
 """
-ros2 run pkg_driver_control_v2 chest_board_node
-
-Detect a box, publish grasp TFs, and plan a staged dual-arm pick with MoveIt."""
-
 import argparse
 import bisect
 from collections.abc import Mapping, Sequence
@@ -101,7 +106,7 @@ MARKER_TO_CENTER_M = (
 
 # 左右臂抓取点分别从箱体 +X、+Y、+Z 面向内量，单位 m。抓取姿态与箱体一致。
 GRASP_FROM_POS_M = {
-    "l_box_grasp": (0.015, 0.589, 0.1975),   # 左臂
+    "l_box_grasp": (0.015, 0.562, 0.1975),   # 左臂
     "r_box_grasp": (0.015, 0.030, 0.1975),  # 右臂
 }
 PREGRASP_OUTSIDE_M = 0.15  # 从抓取点沿箱体局部 Y 轴偏移，左臂 −Y，右臂 +Y
@@ -111,21 +116,19 @@ GRASP_OFFSETS = {
     for frame, distances in GRASP_FROM_POS_M.items()
 }
 
-# 动态计算机械臂抱箱后的后退距离和下降距离。
-TRANSFER_REFERENCE_MARKER_TO_CENTER_M = (0.0, 0.187 - BOX_SIZE_M[1] / 2, 0.016 - BOX_SIZE_M[2] / 2)
-TRANSFER_REFERENCE_TAG_XZ_M = (0.5407, 0.7426)
-REFERENCE_RETRACT_M = 0.43
-REFERENCE_LOWER_M = 0.342
+# moveit_base_link 下 aruco_0 的基准 (X, Z)，单位 m。
+TRANSFER_REFERENCE_TAG_XZ_M = (0.548, 1.009)
+REFERENCE_RETRACT_M = 0.49
+REFERENCE_LOWER_M = 0.33
 
 # --sim：固定视觉结果，坐标均位于 moveit_base_link。
-SIM_MARKER_ID = 33
-SIM_MARKER_XYZ = (0.5397, -0.0025, 0.7278)
-SIM_BOX_XYZ = (0.7208, 0.0063, 0.7375)
+SIM_MARKER_XYZ = (TRANSFER_REFERENCE_TAG_XZ_M[0], 0.002, TRANSFER_REFERENCE_TAG_XZ_M[1])
 SIM_BOX_XYZW = (-0.5173, 0.4981, 0.4773, -0.5064)
 
+# 规划组、抱箱 TCP、目标抓取坐标系、预抓取偏移方向。
 ARMS = (
-    ("left_arm", "l_tool", "l_box_grasp", -1),
-    ("right_arm", "r_tool", "r_box_grasp", 1),
+    ("left_arm", "l_box", "l_box_grasp", -1),
+    ("right_arm", "r_box", "r_box_grasp", 1),
 )
 GRASP_BASE_FRAMES = {frame: f"{link[0]}_base_link" for _, link, frame, _ in ARMS}
 ARM_JOINTS = tuple(f"{side}_arm_joint{i}" for side in "lr" for i in range(1, 7))
@@ -173,7 +176,7 @@ CART_PRISMATIC_JUMP_THRESHOLD = 0.02
 JOINT_STATES_TOPIC = "/g01/joint_states"
 LIFT_M = 0.15
 CLAW_TOPIC = "/driver_control/claw"
-CLAW_OPEN = -45.0
+CLAW_OPEN = 45.0
 CLAW_CLOSED = 12.0
 CLAW_SETTLE_SEC = 1.0
 MOBILE_SPEED_TOPIC = "/mobile_set_speed"
@@ -599,7 +602,7 @@ class BoxNode(Node):
         self.sim = sim
         self.marker_id = self.declare_parameter("marker_id", DEFAULT_MARKER_ID).value
         if self.sim:
-            self.marker_id = SIM_MARKER_ID
+            self.marker_id = DEFAULT_MARKER_ID
             self.get_logger().info(f"--sim：使用标签 {self.marker_id} 的固定视觉数据，跳过识别定位；运动仍由 MoveIt 执行")
         self.tag_frame = f"aruco_{self.marker_id}"
         self.tf_broadcaster = TransformBroadcaster(self)
@@ -687,7 +690,7 @@ class BoxNode(Node):
         marker_rotation = box_rotation * self.box_rotation_in_tag.inv()
         return {SCENE_FRAME: (
             make_pose(SIM_MARKER_XYZ, marker_rotation),
-            make_pose(SIM_BOX_XYZ, box_rotation),
+            make_pose(SIM_MARKER_XYZ + box_rotation.apply(MARKER_TO_CENTER_M), box_rotation),
         )}
 
     def add_box(self):
@@ -1068,7 +1071,7 @@ class BoxNode(Node):
             group:
                 SRDF 规划组，例如 ``left_arm``、``right_body``。
             link:
-                沿直线运动的末端 link，例如 ``l_tool`` 或 ``r_tool``。
+                沿直线运动的末端 link，例如 ``l_box`` 或 ``r_box``。
             end_pose:
                 直线终点位姿，必须在 ``plan_frame`` 中表达。
             speed_scale:
@@ -1370,17 +1373,18 @@ class BoxNode(Node):
     def pregrasp_candidates(self, current, pregrasp):
         log = self.get_logger()
         left_names, right_names = ARM_JOINTS[:6], ARM_JOINTS[6:]
-        left_pose, right_pose = (pregrasp[frame] for _, _, frame, _ in ARMS)
+        (left_group, left_link, left_frame, _), (right_group, right_link, right_frame, _) = ARMS
+        left_pose, right_pose = pregrasp[left_frame], pregrasp[right_frame]
         left_point, right_point = 1, 2
         log.info(f"[unload] 左右纯臂 IK 使用 {SCENE_FRAME} 目标和完整预计关节状态")
         left_solutions = self._solve_ik_candidates_from_seed(
-            "left_arm", "l_tool", left_pose, left_names, current, plan_frame=SCENE_FRAME,
+            left_group, left_link, left_pose, left_names, current, plan_frame=SCENE_FRAME,
             n_attempts=UNLOAD_PLACE_ARM_IK_ATTEMPTS, max_solutions=UNLOAD_PLACE_ARM_IK_MAX_SOLUTIONS,
             random_seed=UNLOAD_PLACE_IK_RANDOM_SEED + left_point * 100 + 1,
             perturb_joint_names=left_names, avoid_collisions=True,
         )
         right_solutions = self._solve_ik_candidates_from_seed(
-            "right_arm", "r_tool", right_pose, right_names, current, plan_frame=SCENE_FRAME,
+            right_group, right_link, right_pose, right_names, current, plan_frame=SCENE_FRAME,
             n_attempts=UNLOAD_PLACE_ARM_IK_ATTEMPTS, max_solutions=UNLOAD_PLACE_ARM_IK_MAX_SOLUTIONS,
             random_seed=UNLOAD_PLACE_IK_RANDOM_SEED + right_point * 100 + 2,
             perturb_joint_names=right_names, avoid_collisions=True,
@@ -1403,7 +1407,7 @@ class BoxNode(Node):
         log.warning("[unload] 纯臂候选均未通过验证，加入腰部和升降，开始求 left_body 构型")
         lead_names = TORSO_JOINTS + left_names
         left_body_solutions = self._solve_ik_candidates_from_seed(
-            "left_body", "l_tool", left_pose, lead_names, current, plan_frame=SCENE_FRAME,
+            "left_body", left_link, left_pose, lead_names, current, plan_frame=SCENE_FRAME,
             n_attempts=UNLOAD_PLACE_BODY_IK_ATTEMPTS, max_solutions=UNLOAD_PLACE_BODY_IK_MAX_SOLUTIONS,
             random_seed=UNLOAD_PLACE_IK_RANDOM_SEED + left_point * 1000 + 3,
             perturb_joint_names=lead_names, avoid_collisions=True,
@@ -1417,7 +1421,7 @@ class BoxNode(Node):
             log.info(f"[unload] 左侧 body 构型 {body_index}/{len(left_body_solutions)}："
                      f"body_joint1={state['body_joint1']:.4f} m，body_joint2={state['body_joint2']:.4f} rad")
             right_solutions = self._solve_ik_candidates_from_seed(
-                "right_arm", "r_tool", right_pose, right_names, state, plan_frame=SCENE_FRAME,
+                right_group, right_link, right_pose, right_names, state, plan_frame=SCENE_FRAME,
                 n_attempts=UNLOAD_PLACE_RIGHT_IK_ATTEMPTS_PER_BODY,
                 max_solutions=UNLOAD_PLACE_RIGHT_IK_MAX_SOLUTIONS_PER_BODY,
                 random_seed=UNLOAD_PLACE_IK_RANDOM_SEED + right_point * 1000 + body_index + 100,
@@ -1453,18 +1457,21 @@ class BoxNode(Node):
                 return False
         return True
 
-    def box_transfer_moves(self, box_pose):
-        tag_x, _, tag_z = position_xyz(box_pose) - pose_rotation(box_pose).apply(
-            TRANSFER_REFERENCE_MARKER_TO_CENTER_M
-        )
+    def box_transfer_moves(self):
+        marker = self.frame_poses.get(self.tag_frame)
+        if marker is None:
+            self.get_logger().error(f"缺少 {self.tag_frame} 坐标，请重新输入 1 识别箱体")
+            return None
+        # 使用本次识别后发布的标签坐标，与抓取点来自同一次测量。
+        tag_x, _, tag_z = position_xyz(marker)
         reference_x, reference_z = TRANSFER_REFERENCE_TAG_XZ_M
         retract = REFERENCE_RETRACT_M + (tag_x - reference_x)
         lower = REFERENCE_LOWER_M + (tag_z - reference_z)
         if not all(isfinite(value) and value > 0 for value in (retract, lower)):
-            self.get_logger().error("根据箱体位置计算的后退或下降距离无效")
+            self.get_logger().error("根据标签位置计算的后退或下降距离无效")
             return None
         self.get_logger().info(
-            f"旧贴标等效位置 X={tag_x:.4f} m、Z={tag_z:.4f} m，"
+            f"{SCENE_FRAME} → {self.tag_frame} X={tag_x:.4f} m、Z={tag_z:.4f} m，"
             f"抱箱后退 {retract:.3f} m、下降 {lower:.3f} m"
         )
         return (
@@ -1493,11 +1500,8 @@ class BoxNode(Node):
                 return [(label, trajectory, start, (starts, targets)), *rest]
         return None
 
-    def plan_box_pick(self, current, collision):
+    def plan_box_pick(self, current, collision, moves):
         log = self.get_logger()
-        moves = self.box_transfer_moves(collision.pose)
-        if moves is None:
-            return None
         grasp = {frame: self.frame_poses[frame] for _, _, frame, _ in ARMS}
         pregrasp = {
             frame: shifted_pose(grasp[frame], pose_rotation(self.grasp_boxes[frame]).apply(
@@ -1557,7 +1561,29 @@ class BoxNode(Node):
             restored = self.restore_box_collision(collision)
         return lines if restored else None
 
-    def execute_trajectory(self, trajectory):
+    def log_arrival_error(self, label, endpoint):
+        # 同一参考系下比较实测关节和本段轨迹末点的 FK，偏差方向为实测减目标。
+        measured = self.read_joints()
+        if measured is None:
+            self.get_logger().warning(f"{label} 到位误差不可用：未收到完整关节反馈")
+            return
+        links = [link for _, link, _, _ in ARMS]
+        actual = self.forward_poses(measured, links)
+        target = self.forward_poses(endpoint, links)
+        if actual is None or target is None:
+            self.get_logger().warning(f"{label} 到位误差不可用：末端 FK 计算失败")
+            return
+        for link in links:
+            delta = (position_xyz(actual[link]) - position_xyz(target[link])) * 1000
+            rotation = pose_rotation(target[link]).inv() * pose_rotation(actual[link])
+            self.get_logger().info(
+                f"{label} {link} 到位误差（参考坐标系={SCENE_FRAME}，实测减目标）："
+                f"位置={np.linalg.norm(delta):.3f} mm，"
+                f"ΔXYZ=({delta[0]:+.3f}, {delta[1]:+.3f}, {delta[2]:+.3f}) mm，"
+                f"姿态={math.degrees(rotation.magnitude()):.4f}°"
+            )
+
+    def execute_trajectory(self, trajectory, label, start):
         send = self.execution_client.send_goal_async(ExecuteTrajectory.Goal(trajectory=trajectory))
         goal = self.wait_result(send, "发送轨迹", TIMEOUT_SEC)
         if goal is None:
@@ -1589,6 +1615,7 @@ class BoxNode(Node):
                 f"轨迹执行失败，状态 {result.status}，错误码 {result.result.error_code.val}"
             )
             return False
+        self.log_arrival_error(label, trajectory_state(start, trajectory, -1))
         return True
 
     def prepare_transfer_for_execution(self, stages, actual):
@@ -1687,7 +1714,7 @@ class BoxNode(Node):
             ):
                 self.get_logger().error(f"{label}的实际关节状态与缓存轨迹起点不一致，停止返程")
                 return
-            if not self.execute_trajectory(reverse_joint_trajectory(forward)):
+            if not self.execute_trajectory(reverse_joint_trajectory(forward), label, expected):
                 return
             print(f"{GREEN}已完成{label}{RESET}")
             if claw_step is not None:
@@ -1703,11 +1730,14 @@ class BoxNode(Node):
         if collision is None:
             self.get_logger().error("请先输入 1 识别并添加箱体")
             return
+        moves = self.box_transfer_moves()
+        if moves is None:
+            return
         self.command_claw(CLAW_OPEN)
         current = self.read_joints()
         if current is None:
             return
-        stages = self.plan_box_pick(current, collision)
+        stages = self.plan_box_pick(current, collision, moves)
         if stages is None:
             self.get_logger().error("抱箱和放箱路径未全部通过规划检查")
             return
@@ -1738,7 +1768,7 @@ class BoxNode(Node):
                 if remaining_stages is None:
                     return
                 stages[index:] = remaining_stages
-                trajectory = stages[index][1]
+                _, trajectory, start, _ = stages[index]
             if index == 1:
                 # The box is out of the scene after contact; require a fresh detection for a new pick.
                 self.box_collision = None
@@ -1746,7 +1776,7 @@ class BoxNode(Node):
             if index == 2:
                 # Stop publishing the original grasp locations as the box starts moving.
                 self.frame_poses.clear()
-            if not self.execute_trajectory(trajectory):
+            if not self.execute_trajectory(trajectory, label, start):
                 return
             print(f"{GREEN}已完成{label}{RESET}")
             if index == 2:
