@@ -119,13 +119,14 @@ GRASP_OFFSETS = {
     for frame, distances in GRASP_FROM_POS_M.items()
 }
 
-# moveit_base_link 下 aruco_0 的基准 (X, Z)，单位 m。
-TRANSFER_REFERENCE_TAG_XZ_M = (0.548, 1.009)
-REFERENCE_RETRACT_M = 0.49
-REFERENCE_LOWER_M = 0.23
+# 后退终点：两 TCP 的中点位于基坐标系 (0.266, 0, 较低的抬升后高度)。
+RETREAT_X_M = 0.266
+TCP_HALF_SPAN_M = 0.266
+# 各列分别是 TCP 的 +X、+Y、+Z 在 moveit_base_link 下的方向。
+LEVEL_ROTATION = Rotation.from_matrix([[0, 0, 1], [0, -1, 0], [1, 0, 0]])
 
 # --sim：固定视觉结果，坐标均位于 moveit_base_link。
-SIM_MARKER_XYZ = (TRANSFER_REFERENCE_TAG_XZ_M[0], 0.002, TRANSFER_REFERENCE_TAG_XZ_M[1])
+SIM_MARKER_XYZ = (0.548, 0.002, 1.009)
 SIM_BOX_XYZW = (-0.5173, 0.4981, 0.4773, -0.5064)
 
 # 规划组、抱箱 TCP、目标抓取坐标系、预抓取偏移方向。
@@ -185,8 +186,10 @@ MOBILE_SPEED_TOPIC = "/mobile_set_speed"
 MOBILE_SPEED_Y_MPS = -0.05
 MOBILE_SPEED_DURATION_SEC = 6
 MOBILE_SPEED_RATE_HZ = 10
-POST_RELEASE_LOWER_M = 0.03
-SPREAD_M = 0.10
+# 较低 TCP 在 Z=1.104 m 时下降 37.9 cm，松爪后的动作固定。
+RELEASE_Z_M = 1.104 - 0.379
+POST_RELEASE_LOWER_M = 0.037
+SPREAD_M = 0.08
 CARTESIAN_STEP_M = CART_EEF_STEP
 COLLISION_CHECK_STEP_RAD = 0.025
 COLLISION_CHECK_STEP_M = 0.005
@@ -222,6 +225,48 @@ def pose_matrix(pose):
     matrix[:3, :3] = pose_rotation(pose).as_matrix()
     matrix[:3, 3] = position_xyz(pose)
     return matrix
+
+
+def placement_distance(poses):
+    heights = [poses[frame].position.z for _, _, frame, _ in ARMS]
+    return min(heights) - RELEASE_Z_M if all(map(isfinite, heights)) else math.nan
+
+
+class RigidRetreat:
+    """以两 TCP 的中点为原点，沿同一刚体路径搬运并调平箱体。"""
+
+    def __init__(self, starts):
+        pair = [starts[frame] for _, _, frame, _ in ARMS]
+        xyz = np.array([position_xyz(pose) for pose in pair])
+        self.origin = xyz.mean(axis=0)
+        self.end = np.array([RETREAT_X_M, 0.0, xyz[:, 2].min()])
+        self.rotation = pose_rotation(pair[0])  # 左 TCP 作为刚体参考，右 TCP 必须满足相对约束
+        self.rotvec = (self.rotation.inv() * LEVEL_ROTATION).as_rotvec()
+        # 平移距离加上旋转弧长是任一 TCP 路程的上界。平滑进度最大斜率为 1.5。
+        length = np.linalg.norm(self.end - self.origin) + TCP_HALF_SPAN_M * np.linalg.norm(self.rotvec)
+        self.steps = max(2, ceil(1.5 * length / CARTESIAN_STEP_M))
+
+    def poses(self, fraction):
+        phase = fraction ** 2 * (3 - 2 * fraction)
+        center = self.origin + phase * (self.end - self.origin)
+        rotation = self.rotation * Rotation.from_rotvec(phase * self.rotvec)
+        offset = rotation.apply([0, TCP_HALF_SPAN_M, 0])
+        return {frame: make_pose(center + side * offset, rotation) for _, _, frame, side in ARMS}
+
+    def matches(self, actual, fraction):
+        desired = self.poses(fraction)
+        for frame, target in desired.items():
+            pose = actual[frame]
+            if not (np.linalg.norm(position_xyz(pose) - position_xyz(target)) <= UNLOAD_PLACE_POSITION_TOLERANCE
+                    and (pose_rotation(pose).inv() * pose_rotation(target)).magnitude()
+                    <= UNLOAD_PLACE_ORIENTATION_TOLERANCE):
+                return False
+        # 单独约束右 TCP 在左 TCP 坐标系中的位置和姿态，防止两臂挤压或拉开箱体。
+        left, right = (actual[frame] for _, _, frame, _ in ARMS)
+        inverse = pose_rotation(left).inv()
+        delta = inverse.apply(position_xyz(right) - position_xyz(left))
+        return (np.linalg.norm(delta - [0, 2 * TCP_HALF_SPAN_M, 0]) <= UNLOAD_PLACE_POSITION_TOLERANCE
+                and (inverse * pose_rotation(right)).magnitude() <= UNLOAD_PLACE_ORIENTATION_TOLERANCE)
 
 
 def load_extrinsics(arm, base_frame):
@@ -1364,7 +1409,50 @@ class BoxNode(Node):
             distances.append((position_xyz(actual) - start) @ line / np.linalg.norm(line))
         return not synchronized or abs(distances[0] - distances[1]) <= SYNC_TRANSLATION_TOLERANCE_M
 
-    def validate_path(self, trajectory, start, cartesian=None, synchronized=False):
+    def tcp_poses(self, state):
+        poses = self.forward_poses(state, [link for _, link, _, _ in ARMS])
+        if poses is None:
+            return None
+        return {frame: poses[link] for _, link, frame, _ in ARMS}
+
+    def retreat_candidates(self, start, retreat):
+        # 优先固定躯干。联动时由一侧先求躯干和手臂，另一侧在同一躯干状态下求解。
+        for order, use_body in ((ARMS, False), (ARMS, True), (ARMS[::-1], True)):
+            trajectory = self.plan_rigid_retreat(start, retreat, order, use_body)
+            if trajectory is not None and self.validate_path(trajectory, start, retreat=retreat):
+                yield trajectory
+
+    def plan_rigid_retreat(self, start, retreat, order, use_body):
+        state = dict(start)
+        positions = [[state[name] for name in SHARED_PATH_JOINTS]]
+        for i in range(1, retreat.steps + 1):
+            pair = retreat.poses(i / retreat.steps)
+            for index, (group, link, frame, _) in enumerate(order):
+                names = tuple(name for name in ARM_JOINTS if name[0] == link[0])
+                if use_body and index == 0:
+                    group = group.removesuffix("_arm") + "_body"
+                    names = TORSO_JOINTS + names
+                solution = self._solve_ik(group, link, pair[frame], state, plan_frame=SCENE_FRAME)
+                if solution is None:
+                    return None
+                for name in names:
+                    limit = COLLISION_CHECK_STEP_M if name in LINEAR_JOINTS else FOLLOWER_JOINT_STEP_RAD
+                    if (name not in solution or not isfinite(solution[name])
+                            or abs(solution[name] - state[name]) > limit):
+                        return None
+                    state[name] = solution[name]
+            positions.append([state[name] for name in SHARED_PATH_JOINTS])
+        # 所有关节共用一条时间轴，按 YAML 上限统一拉伸时间。
+        times = np.arange(len(positions)) * CONTROLLER_PERIOD_SEC
+        trajectory = time_shared_body_path(times, positions)
+        if not use_body:
+            joints = trajectory.joint_trajectory
+            joints.joint_names = list(ARM_JOINTS)
+            for point in joints.points:
+                point.positions = point.positions[len(TORSO_JOINTS):]
+        return trajectory
+
+    def validate_path(self, trajectory, start, cartesian=None, synchronized=False, *, retreat=None):
         joints = trajectory.joint_trajectory
         names = joints.joint_names
         points = joints.points
@@ -1375,17 +1463,23 @@ class BoxNode(Node):
         request = GetStateValidity.Request()
         # Leaving group_name empty checks collisions for the whole robot.
         step_sizes = collision_step_sizes(names)
-        samples = [points[0]]
-        for a, b in zip(points, points[1:]):
+        samples = [(0.0, points[0])]
+        for i, (a, b) in enumerate(zip(points, points[1:])):
             count = max(1, ceil(np.max(np.abs(b - a) / step_sizes)))
-            samples.extend(a + (b - a) * (j / count) for j in range(1, count + 1))
-        for index, point in enumerate(samples):
+            samples.extend(((i + j / count) / (len(points) - 1), a + (b - a) * (j / count))
+                           for j in range(1, count + 1))
+        for index, (fraction, point) in enumerate(samples):
             state = {**start, **dict(zip(names, point.tolist()))}
             request.robot_state = robot_state(state)
             result = self.call_service(self.validity_client, request)
             if result is None or not result.valid:
                 self.get_logger().error(f"双臂合并轨迹状态 {index} 未通过场景碰撞检查")
                 return False
+            if retreat is not None:
+                pair = self.tcp_poses(state)
+                if pair is None or not retreat.matches(pair, fraction):
+                    self.get_logger().error(f"后退轨迹采样点 {index} 未满足双臂刚体约束")
+                    return False
             if cartesian is not None:
                 endpoint = 0.0 if index == 0 else 1.0 if index == len(samples) - 1 else None
                 if not self.check_cartesian_pair(state, *cartesian, synchronized, endpoint):
@@ -1492,36 +1586,39 @@ class BoxNode(Node):
         if marker is None:
             self.get_logger().error(f"缺少 {self.tag_frame} 坐标，请重新输入 1 识别箱体")
             return None
-        # 使用本次识别后发布的标签坐标，与抓取点来自同一次测量。
-        tag_x, _, tag_z = position_xyz(marker)
-        reference_x, reference_z = TRANSFER_REFERENCE_TAG_XZ_M
-        retract = REFERENCE_RETRACT_M + (tag_x - reference_x)
-        lower = REFERENCE_LOWER_M + (tag_z - reference_z)
-        if not all(isfinite(value) and value > 0 for value in (retract, lower)):
-            self.get_logger().error("根据标签位置计算的后退或下降距离无效")
-            return None
-        self.get_logger().info(
-            f"{SCENE_FRAME} → {self.tag_frame} X={tag_x:.4f} m、Z={tag_z:.4f} m，"
-            f"抱箱后退 {retract:.3f} m、下降 {lower:.3f} m"
-        )
         return (
             (f"双臂抬升 {LIFT_M * 100:g} cm", ((0.0, 0.0, LIFT_M),) * len(ARMS)),
-            (f"双臂后退 {retract * 100:.1f} cm", ((-retract, 0.0, 0.0),) * len(ARMS)),
-            (f"双臂下降 {lower * 100:.1f} cm", ((0.0, 0.0, -lower),) * len(ARMS)),
+            ("双臂约束后退并调平", None),  # 抬升后根据两个 TCP 的高度确定绝对目标
+            (f"双臂直线下降至较低 TCP 高度 {RELEASE_Z_M:.3f} m", placement_distance),
             (f"双臂再下降 {POST_RELEASE_LOWER_M * 100:g} cm",
              ((0.0, 0.0, -POST_RELEASE_LOWER_M),) * len(ARMS)),
-            ("双臂张开 10 cm", ((0.0, SPREAD_M, 0.0), (0.0, -SPREAD_M, 0.0))),
+            (f"双臂各张开 {SPREAD_M * 100:g} cm", ((0.0, SPREAD_M, 0.0), (0.0, -SPREAD_M, 0.0))),
         )
 
     def plan_box_transfers(self, start, starts, moves):
         if not moves:
             return []
         label, offsets = moves[0]
-        targets = {
-            frame: shifted_pose(starts[frame], offset)
-            for (_, _, frame, _), offset in zip(ARMS, offsets)
-        }
-        for trajectory in self.cartesian_candidates(start, starts, targets, synchronized=True):
+        if offsets is placement_distance:
+            lower = placement_distance(starts)
+            if not isfinite(lower) or lower <= 0:
+                self.get_logger().error("较低 TCP 高度无效或未高于松爪高度，无法规划下降")
+                return None
+            offsets = ((0.0, 0.0, -lower),) * len(ARMS)
+        if offsets is None:
+            retreat = RigidRetreat(starts)
+            if not retreat.matches(starts, 0.0):
+                self.get_logger().error("后退起点不满足双臂刚体约束，检查抓取间距和姿态")
+                return None
+            targets = retreat.poses(1.0)
+            candidates = self.retreat_candidates(start, retreat)
+        else:
+            targets = {
+                frame: shifted_pose(starts[frame], offset)
+                for (_, _, frame, _), offset in zip(ARMS, offsets)
+            }
+            candidates = self.cartesian_candidates(start, starts, targets, synchronized=True)
+        for trajectory in candidates:
             endpoint = trajectory_state(start, trajectory, -1)
             rest = self.plan_box_transfers(endpoint, targets, moves[1:])
             if rest is not None:
@@ -1646,8 +1743,8 @@ class BoxNode(Node):
         self.log_arrival_error(label, trajectory_state(start, trajectory, -1))
         return True
 
-    def prepare_transfer_for_execution(self, stages, actual):
-        label, trajectory, start, cartesian = stages[0]
+    def prepare_transfer_for_execution(self, stages, actual, moves, measured_poses=None):
+        label, trajectory, start, _ = stages[0]
         expected = trajectory_state(start, trajectory, 0)
 
         def start_error(path, measured):
@@ -1658,31 +1755,34 @@ class BoxNode(Node):
             )
 
         error, joint = start_error(trajectory, actual)
-        if error <= MOVEIT_START_TOLERANCE:
-            # 规划阶段已验证整段轨迹，执行前只确认实测起点。
+        is_retreat = moves[0][1] is None
+        if not is_retreat and measured_poses is None and error <= MOVEIT_START_TOLERANCE:
             return stages
         if any(abs(actual[name] - value) > (0.005 if name in LINEAR_JOINTS else 0.02)
                for name, value in expected.items()):
             self.get_logger().error(f"{label}前实测关节状态已偏离规划起点，停止执行")
             return None
 
-        self.get_logger().info(
-            f"{label}起点关节 {joint} 偏差 {error:.5f} 超过 MoveIt 容差 "
-            f"{MOVEIT_START_TOLERANCE:.3f}，从当前实测姿态重新规划剩余直线"
-        )
-        poses = self.forward_poses(actual, [link for _, link, _, _ in ARMS])
-        if poses is None:
+        starts = measured_poses if measured_poses is not None else self.tcp_poses(actual)
+        if starts is None:
             self.get_logger().error(f"无法计算{label}起点实测末端位姿")
             return None
-        starts = {frame: poses[link] for _, link, frame, _ in ARMS}
-        moves = [
-            (step_label, tuple(position_xyz(to_poses[frame]) - position_xyz(from_poses[frame])
-                               for _, _, frame, _ in ARMS))
-            for step_label, _, _, (from_poses, to_poses) in stages
-        ]
+        if is_retreat:
+            z = min(pose.position.z for pose in starts.values())
+            self.get_logger().info(
+                f"抬升后实测后退目标（{SCENE_FRAME}）：X={RETREAT_X_M:.4f}，"
+                f"左右 Y=±{TCP_HALF_SPAN_M:.4f}，Z={z:.4f} m"
+            )
+        elif moves[0][1] is placement_distance:
+            lower = placement_distance(starts)
+            self.get_logger().info(
+                f"较低 TCP 实测 Z={lower + RELEASE_Z_M:.4f} m，双臂同步下降 {lower * 100:.2f} cm"
+            )
+        else:
+            self.get_logger().info(f"{label}起点关节 {joint} 偏差 {error:.5f}，从实测姿态重新规划")
         refreshed = self.plan_box_transfers(actual, starts, moves)
         if refreshed is None:
-            self.get_logger().error("从实测姿态重新规划剩余直线失败")
+            self.get_logger().error("从实测姿态重新规划剩余搬运轨迹失败")
             return None
         latest = self.read_joints()
         if latest is None:
@@ -1691,6 +1791,11 @@ class BoxNode(Node):
         if error > MOVEIT_START_TOLERANCE:
             self.get_logger().error(f"重规划后关节 {joint} 起点仍偏差 {error:.5f}，停止执行")
             return None
+        if is_retreat:
+            pair = self.tcp_poses(latest)
+            if pair is None or not RigidRetreat(starts).matches(pair, 0.0):
+                self.get_logger().error("重规划期间双臂实测位姿已偏离后退起点，停止执行")
+                return None
         return refreshed
 
     def spin_for(self, seconds):
@@ -1722,10 +1827,10 @@ class BoxNode(Node):
     def return_box(self, stages, confirm):
         # 倒放实际执行的六段直线，最后停在取箱预备位。
         return_steps = (
-            ("双臂合拢", None),
+            (f"双臂各合拢 {SPREAD_M * 100:g} cm", None),
             (f"双臂向上抬 {POST_RELEASE_LOWER_M * 100:g} cm", ("闭合夹爪", CLAW_CLOSED)),
             ("双臂向上抬至搬运高度", None),
-            ("双臂向前", ("松开夹爪", CLAW_OPEN)),
+            ("双臂向前并恢复取箱姿态", ("松开夹爪", CLAW_OPEN)),
             (f"双臂向下 {LIFT_M * 100:g} cm", None),
             ("双臂张开至取箱预备位", None),
         )
@@ -1791,8 +1896,18 @@ class BoxNode(Node):
             if index == 1 and not self.apply_scene(CollisionObject(id=BOX_ID, operation=CollisionObject.REMOVE)):
                 self.restore_box_collision(collision)
                 return
+            pair = None
+            if index == 4:
+                # 下降前检查后退的实际终点，包括两臂相对位姿。
+                retreat = RigidRetreat(stages[index - 1][3][0])
+                pair = self.tcp_poses(actual)
+                if pair is None:
+                    self.get_logger().error("后退后无法获取双臂实测位姿，停止下降")
+                    return
+                if not retreat.matches(pair, 1.0):
+                    self.get_logger().warning("后退后双臂调平目标或相对位姿超差，继续进行下降前检查")
             if index >= 2:
-                remaining_stages = self.prepare_transfer_for_execution(stages[index:], actual)
+                remaining_stages = self.prepare_transfer_for_execution(stages[index:], actual, moves[index - 2:], pair)
                 if remaining_stages is None:
                     return
                 stages[index:] = remaining_stages
