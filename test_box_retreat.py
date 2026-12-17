@@ -78,6 +78,28 @@ class RetreatTests(unittest.TestCase):
             np.testing.assert_allclose(b.pose_rotation(pose).as_matrix(),
                                        [[0, 0, 1], [0, -1, 0], [1, 0, 0]], atol=1e-12)
 
+    def test_independent_tcp_offsets_preserved_during_retreat(self):
+        # 模拟独立标定后，间距为 538 mm，且右侧具有额外的姿态和位置偏差。
+        left = self.starts["l_box_grasp"]
+        rotation = b.pose_rotation(left)
+        axis = Rotation.from_euler("x", 1.2, degrees=True).apply([0., .538, 0.])
+        right = b.make_pose(b.position_xyz(left) + rotation.apply(axis),
+                            rotation * Rotation.from_euler("z", .8, degrees=True))
+        starts = {"l_box_grasp": left, "r_box_grasp": right}
+        path = b.RigidRetreat(starts)
+        self.assertTrue(path.matches(starts, 0.))
+        expected = np.linalg.solve(b.pose_matrix(left), b.pose_matrix(right))
+        for t in np.linspace(0., 1., 51):
+            poses = path.poses(t)
+            a, c = map(b.pose_matrix, poses.values())
+            np.testing.assert_allclose(np.linalg.solve(a, c), expected, atol=1e-12)
+            self.assertTrue(path.matches(poses, t))
+        height = min(left.position.z, right.position.z)
+        np.testing.assert_allclose(a[:3, 3], [.266, .269, height], atol=1e-12)
+        np.testing.assert_allclose(c[:3, 3], [.266, -.269, height], atol=1e-12)
+        with self.assertRaises(ValueError):
+            b.RigidRetreat(dict.fromkeys(starts, left))
+
     def test_relative_error_rejected(self):
         poses = self.path.poses(.5)
         for _, _, frame, side in b.ARMS:
@@ -119,6 +141,11 @@ class RetreatTests(unittest.TestCase):
                 poses[frame] = b.make_pose(q[:3], b.LEVEL_ROTATION * Rotation.from_rotvec(q[3:]))
             return poses
 
+        right = self.starts["r_box_grasp"]
+        self.starts["r_box_grasp"] = b.make_pose(
+            b.position_xyz(right) + [.003, -.004, .001],
+            b.pose_rotation(right) * Rotation.from_euler("y", .7, degrees=True))
+        self.path = b.RigidRetreat(self.starts)
         start = dict.fromkeys(b.BODY_JOINTS, 0.)
         for _, link, frame, _ in b.ARMS:
             start.update(encode(link, self.starts[frame]))

@@ -121,7 +121,6 @@ GRASP_OFFSETS = {
 
 # 后退终点：两 TCP 的中点位于基坐标系 (0.266, 0, 较低的抬升后高度)。
 RETREAT_X_M = 0.266
-TCP_HALF_SPAN_M = 0.266
 # 各列分别是 TCP 的 +X、+Y、+Z 在 moveit_base_link 下的方向。
 LEVEL_ROTATION = Rotation.from_matrix([[0, 0, 1], [0, -1, 0], [1, 0, 0]])
 
@@ -240,18 +239,39 @@ class RigidRetreat:
         xyz = np.array([position_xyz(pose) for pose in pair])
         self.origin = xyz.mean(axis=0)
         self.end = np.array([RETREAT_X_M, 0.0, xyz[:, 2].min()])
-        self.rotation = pose_rotation(pair[0])  # 左 TCP 作为刚体参考，右 TCP 必须满足相对约束
+        left, right = map(pose_rotation, pair)
+        baseline = xyz[1] - xyz[0]
+        self.span = np.linalg.norm(baseline)
+        if not np.isfinite(xyz).all() or self.span < 1e-8:
+            raise ValueError("左右 TCP 坐标无效或重合，无法建立搬运坐标系")
+
+        # 保存抬升起点的完整相对变换 T_left^-1 T_right，不预设两臂同向或固定间距。
+        self.relative_xyz = left.inv().apply(baseline)
+        self.relative_rotation = left.inv() * right
+
+        # 搬运坐标系的 +Y 从左 TCP 指向右 TCP，+X 由两 TCP 的平均 X 方向投影得到。
+        y = baseline / self.span
+        x_hint = left.as_matrix()[:, 0] + right.as_matrix()[:, 0]
+        z = np.cross(x_hint, y)
+        if np.linalg.norm(z) < 1e-8:
+            raise ValueError("无法从两侧 TCP 的 X 方向和连线确定调平姿态")
+        z /= np.linalg.norm(z)
+        self.rotation = Rotation.from_matrix(np.column_stack((np.cross(y, z), y, z)))
+        self.local_rotations = [self.rotation.inv() * r for r in (left, right)]
         self.rotvec = (self.rotation.inv() * LEVEL_ROTATION).as_rotvec()
         # 平移距离加上旋转弧长是任一 TCP 路程的上界。平滑进度最大斜率为 1.5。
-        length = np.linalg.norm(self.end - self.origin) + TCP_HALF_SPAN_M * np.linalg.norm(self.rotvec)
+        length = np.linalg.norm(self.end - self.origin) + self.span / 2 * np.linalg.norm(self.rotvec)
         self.steps = max(2, ceil(1.5 * length / CARTESIAN_STEP_M))
 
     def poses(self, fraction):
         phase = fraction ** 2 * (3 - 2 * fraction)
         center = self.origin + phase * (self.end - self.origin)
         rotation = self.rotation * Rotation.from_rotvec(phase * self.rotvec)
-        offset = rotation.apply([0, TCP_HALF_SPAN_M, 0])
-        return {frame: make_pose(center + side * offset, rotation) for _, _, frame, side in ARMS}
+        offset = rotation.apply([0, self.span / 2, 0])
+        return {
+            frame: make_pose(center + side * offset, rotation * local)
+            for (_, _, frame, side), local in zip(ARMS, self.local_rotations)
+        }
 
     def matches(self, actual, fraction):
         desired = self.poses(fraction)
@@ -265,8 +285,9 @@ class RigidRetreat:
         left, right = (actual[frame] for _, _, frame, _ in ARMS)
         inverse = pose_rotation(left).inv()
         delta = inverse.apply(position_xyz(right) - position_xyz(left))
-        return (np.linalg.norm(delta - [0, 2 * TCP_HALF_SPAN_M, 0]) <= UNLOAD_PLACE_POSITION_TOLERANCE
-                and (inverse * pose_rotation(right)).magnitude() <= UNLOAD_PLACE_ORIENTATION_TOLERANCE)
+        rotation_error = self.relative_rotation.inv() * (inverse * pose_rotation(right))
+        return (np.linalg.norm(delta - self.relative_xyz) <= UNLOAD_PLACE_POSITION_TOLERANCE
+                and rotation_error.magnitude() <= UNLOAD_PLACE_ORIENTATION_TOLERANCE)
 
 
 def load_extrinsics(arm, base_frame):
@@ -1606,9 +1627,10 @@ class BoxNode(Node):
                 return None
             offsets = ((0.0, 0.0, -lower),) * len(ARMS)
         if offsets is None:
-            retreat = RigidRetreat(starts)
-            if not retreat.matches(starts, 0.0):
-                self.get_logger().error("后退起点不满足双臂刚体约束，检查抓取间距和姿态")
+            try:
+                retreat = RigidRetreat(starts)
+            except ValueError as error:
+                self.get_logger().error(f"后退起点无效：{error}")
                 return None
             targets = retreat.poses(1.0)
             candidates = self.retreat_candidates(start, retreat)
@@ -1768,10 +1790,16 @@ class BoxNode(Node):
             self.get_logger().error(f"无法计算{label}起点实测末端位姿")
             return None
         if is_retreat:
-            z = min(pose.position.z for pose in starts.values())
+            try:
+                retreat = RigidRetreat(starts)
+            except ValueError as error:
+                self.get_logger().error(f"抬升后实测位姿无效：{error}")
+                return None
             self.get_logger().info(
-                f"抬升后实测后退目标（{SCENE_FRAME}）：X={RETREAT_X_M:.4f}，"
-                f"左右 Y=±{TCP_HALF_SPAN_M:.4f}，Z={z:.4f} m"
+                f"抬升后实测 TCP 间距={retreat.span * 1000:.2f} mm，"
+                f"相对姿态角={math.degrees(retreat.relative_rotation.magnitude()):.3f}°；"
+                f"后退目标（{SCENE_FRAME}）：X={RETREAT_X_M:.4f}，"
+                f"左右 Y=±{retreat.span / 2:.4f}，Z={retreat.end[2]:.4f} m"
             )
         elif moves[0][1] is placement_distance:
             lower = placement_distance(starts)
@@ -1793,7 +1821,7 @@ class BoxNode(Node):
             return None
         if is_retreat:
             pair = self.tcp_poses(latest)
-            if pair is None or not RigidRetreat(starts).matches(pair, 0.0):
+            if pair is None or not retreat.matches(pair, 0.0):
                 self.get_logger().error("重规划期间双臂实测位姿已偏离后退起点，停止执行")
                 return None
         return refreshed
