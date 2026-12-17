@@ -111,7 +111,29 @@ class RetreatTests(unittest.TestCase):
         ).orientation
         self.assertFalse(self.path.matches(poses, .5))
 
-    def test_replan_uses_measured_lift_height(self):
+    def test_cached_retreat_and_descent_within_joint_tolerance(self):
+        moves = b.BoxNode.box_transfer_moves(self.node)[1:3]
+        start = dict.fromkeys(b.ARM_JOINTS + b.BODY_JOINTS, 0.)
+        trajectory = b.RobotTrajectory()
+        trajectory.joint_trajectory.joint_names = list(b.ARM_JOINTS)
+        trajectory.joint_trajectory.points = [b.JointTrajectoryPoint(positions=[0.] * len(b.ARM_JOINTS))]
+        self.node.retreat_candidates.return_value = [trajectory]
+        self.node.cartesian_candidates.return_value = [trajectory]
+        self.node.plan_box_transfers.side_effect = lambda *args: b.BoxNode.plan_box_transfers(self.node, *args)
+        stages = self.node.plan_box_transfers(start, self.starts, moves)
+        self.node.plan_box_transfers.reset_mock()
+        measured = {k: b.shifted_pose(p, [0., 0., -.004]) for k, p in stages[0][3][1].items()}
+        for index, pair in enumerate((None, measured)):
+            cached = stages[index:]
+            actual = {**start, b.ARM_JOINTS[0]: b.MOVEIT_START_TOLERANCE}
+            result = b.BoxNode.prepare_transfer_for_execution(self.node, cached, actual, moves[index:], pair)
+            self.assertIs(result, cached)
+        self.node.plan_box_transfers.assert_not_called()
+        self.node.tcp_poses.assert_not_called()
+        for pose in stages[1][3][1].values():
+            self.assertAlmostEqual(pose.position.z, b.RELEASE_Z_M)
+
+    def test_replan_above_joint_tolerance(self):
         measured = {frame: b.shifted_pose(pose, [0., 0., -.004]) for frame, pose in self.starts.items()}
         moves = b.BoxNode.box_transfer_moves(self.node)[1:2]
         start = dict.fromkeys(b.ARM_JOINTS + b.BODY_JOINTS, 0.)
@@ -123,7 +145,8 @@ class RetreatTests(unittest.TestCase):
         self.node.retreat_candidates.return_value = [trajectory]
         self.node.plan_box_transfers.side_effect = lambda *args: b.BoxNode.plan_box_transfers(self.node, *args)
         stages = self.node.plan_box_transfers(start, self.starts, moves)
-        refreshed = b.BoxNode.prepare_transfer_for_execution(self.node, stages, start, moves)
+        actual = {**start, b.ARM_JOINTS[0]: .012}
+        refreshed = b.BoxNode.prepare_transfer_for_execution(self.node, stages, actual, moves)
         for pose in refreshed[0][3][1].values():
             self.assertAlmostEqual(pose.position.z, min(p.position.z for p in measured.values()))
 

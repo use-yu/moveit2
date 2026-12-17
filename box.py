@@ -179,7 +179,7 @@ JOINT_STATES_TOPIC = "/g01/joint_states"
 LIFT_M = 0.05
 CLAW_TOPIC = "/driver_control/claw"
 CLAW_OPEN = 45.0
-CLAW_CLOSED = 12.0
+CLAW_CLOSED = -20.0
 CLAW_SETTLE_SEC = 1.0
 MOBILE_SPEED_TOPIC = "/mobile_set_speed"
 MOBILE_SPEED_Y_MPS = -0.05
@@ -1609,7 +1609,7 @@ class BoxNode(Node):
             return None
         return (
             (f"双臂抬升 {LIFT_M * 100:g} cm", ((0.0, 0.0, LIFT_M),) * len(ARMS)),
-            ("双臂约束后退并调平", None),  # 抬升后根据两个 TCP 的高度确定绝对目标
+            ("双臂约束后退并调平", None),  # 按规划的抬升终点计算后退目标
             (f"双臂直线下降至较低 TCP 高度 {RELEASE_Z_M:.3f} m", placement_distance),
             (f"双臂再下降 {POST_RELEASE_LOWER_M * 100:g} cm",
              ((0.0, 0.0, -POST_RELEASE_LOWER_M),) * len(ARMS)),
@@ -1777,14 +1777,17 @@ class BoxNode(Node):
             )
 
         error, joint = start_error(trajectory, actual)
-        is_retreat = moves[0][1] is None
-        if not is_retreat and measured_poses is None and error <= MOVEIT_START_TOLERANCE:
-            return stages
         if any(abs(actual[name] - value) > (0.005 if name in LINEAR_JOINTS else 0.02)
                for name, value in expected.items()):
             self.get_logger().error(f"{label}前实测关节状态已偏离规划起点，停止执行")
             return None
 
+        # 关节起点合格时，后退和下降也直接执行预规划轨迹。实测 TCP 偏差仅用于提示。
+        if error <= MOVEIT_START_TOLERANCE:
+            return stages
+
+        self.get_logger().info(f"{label}起点关节 {joint} 偏差 {error:.5f}，从实测姿态重新规划")
+        is_retreat = moves[0][1] is None
         starts = measured_poses if measured_poses is not None else self.tcp_poses(actual)
         if starts is None:
             self.get_logger().error(f"无法计算{label}起点实测末端位姿")
@@ -1806,8 +1809,6 @@ class BoxNode(Node):
             self.get_logger().info(
                 f"较低 TCP 实测 Z={lower + RELEASE_Z_M:.4f} m，双臂同步下降 {lower * 100:.2f} cm"
             )
-        else:
-            self.get_logger().info(f"{label}起点关节 {joint} 偏差 {error:.5f}，从实测姿态重新规划")
         refreshed = self.plan_box_transfers(actual, starts, moves)
         if refreshed is None:
             self.get_logger().error("从实测姿态重新规划剩余搬运轨迹失败")
@@ -1902,6 +1903,8 @@ class BoxNode(Node):
         if stages is None:
             self.get_logger().error("抱箱和放箱路径未全部通过规划检查")
             return
+        planned_z = min(p.position.z for p in stages[3][3][1].values())
+        self.get_logger().info(f"规划后退终点 Z={planned_z:.4f} m，双臂下降 {(planned_z - RELEASE_Z_M) * 100:.2f} cm")
         print(f"{GREEN}预备、接近、抬升、后退、下降、再下降、张开共 {len(stages)} 段路径均已通过规划检查{RESET}")
         if not self.execution_client.wait_for_server(timeout_sec=TIMEOUT_SEC):
             self.get_logger().error("execute_trajectory 动作服务不可用")
