@@ -6,8 +6,10 @@
   source /home/ws_moveit/install/setup.bash
   cd /home/ws_moveit/src
 
-实际识别（需有 /tag36h11_poses 数据，默认标签 ID 为 0）：
+实际识别（需有 /tag36h11_poses 数据，默认识别 0、1，先收满 10 条的标签优先，同帧按配置顺序选择）：
   python3 box.py --interactive
+仅使用标签 1 的贴标位置和角度：
+  python3 box.py --interactive --ros-args -p marker_id:=1
 仿真（请先启动 MoveIt 仿真环境，--sim 仅替换视觉数据，仍会执行运动）：
   python3 box.py --sim --interactive
 
@@ -89,23 +91,24 @@ PADDING_RGB = (0.85, 0.85, 0.85)
 
 # 实际识别。启动时可用 ROS 参数 marker_id 覆盖默认编号。
 MARKER_TOPIC = "/tag36h11_poses"
-DEFAULT_MARKER_ID = 0
+DEFAULT_MARKER_IDS = (0, 1)  # 新增 ID 时同步添加下方标定和 tag36h11.py 的 TAG_IDS
 MARKER_SAMPLE_COUNT = 10
 
-# 当前贴标位置。X、Y、Z 分别从箱体 +X、+Y、+Z 面向内量到二维码中心，单位为米。
-MARKER_FROM_POS_X_M = 0.0615
-MARKER_FROM_POS_Y_M = 0.296
-MARKER_FROM_POS_Z_M = 0.393
-
-# 黑：根据实际末端到抓取点的距离调整
-BOX_RPY_DEG = (0.2, -2.5, -0.5)  # 箱体相对二维码绕局部 X、Y、Z 轴的旋转
-
-# 二维码中心指向箱体中心的向量，用箱体局部坐标表示，由上面的贴标位置计算。
-MARKER_TO_CENTER_M = (
-    MARKER_FROM_POS_X_M - BOX_SIZE_M[0] / 2,
-    MARKER_FROM_POS_Y_M - BOX_SIZE_M[1] / 2,
-    MARKER_FROM_POS_Z_M - BOX_SIZE_M[2] / 2,
-)
+# 按标签 ID 独立标定。MARKER_FROM_POS_M 依次从箱体 +X、+Y、+Z 面向内量到标签中心（米）。
+# BOX_RPY_DEG 为箱体相对标签绕局部 X、Y、Z 轴的旋转（度）
+# 根据实际末端到抓取点的距离调整。
+# 夹爪距离上方1.5cm,前后在中间，左右正好夹住
+MARKER_CALIBRATIONS = {
+    0: {
+        "MARKER_FROM_POS_M": (0.0615, 0.296, 0.393),
+        "BOX_RPY_DEG": (0.2, -2.5, -0.5),
+    },
+    1: {  
+        "MARKER_FROM_POS_M": (0.0605, 0.295, 0.393),
+        "BOX_RPY_DEG": (0.4, -3.0, -0.1),
+        
+    },
+}
 
 # 左右臂抓取点分别从箱体 +X、+Y、+Z 面向内量，单位 m。抓取姿态与箱体一致。
 GRASP_FROM_POS_M = {
@@ -201,6 +204,14 @@ SHARED_PATH_JOINTS = TORSO_JOINTS + ARM_JOINTS
 TIMEOUT_SEC = 3.0
 GREEN = "\033[32m"
 RESET = "\033[0m"
+
+
+def box_transform_in_tag(marker_id):
+    config = MARKER_CALIBRATIONS[marker_id]
+    rotation = Rotation.from_euler("XYZ", config["BOX_RPY_DEG"], degrees=True)
+    # 从标签中心指向箱体中心的向量，先在箱体坐标系计算，再转到标签坐标系。
+    offset = np.asarray(config["MARKER_FROM_POS_M"]) - np.asarray(BOX_SIZE_M) / 2
+    return rotation, rotation.apply(offset)
 
 
 def make_pose(position, rotation):
@@ -590,13 +601,14 @@ def merge_dual_arm_cartesian_trajectories(
     return merged
 
 
-def read_aruco_pose(node, target_id):
-    return read_marker_pose(node, target_id, MARKER_TOPIC)
-
-
 def read_marker_pose(node, target_id, topic):
-    """Aggregate fresh detections of the target marker."""
-    samples = []
+    result = read_marker_poses(node, (target_id,), topic)
+    return result[1] if result is not None else None
+
+
+def read_marker_poses(node, target_ids, topic):
+    """按 ID 分开采样，返回先收满样本的标签 ID 和位姿。"""
+    samples = {i: [] for i in target_ids}
     mismatched_frame = None
 
     def on_poses(msg):
@@ -608,42 +620,41 @@ def read_marker_pose(node, target_id, topic):
             mismatched_frame = source_frame or "未标记"
             return
         # Both marker topics pack [x, y, z, qx, qy, qz, qw, id] for each tag.
+        seen = set()
         for start in range(0, len(msg.data), 8):
             *pose, marker_id = msg.data[start:start + 8]
-            if marker_id != target_id or not all(map(isfinite, pose)):
+            if marker_id not in samples or marker_id in seen or not all(map(isfinite, pose)):
                 continue
             try:
                 rotation = Rotation.from_quat(pose[3:])
             except ValueError:
                 continue
-            samples.append((pose[:3], rotation))
-            break
+            samples[marker_id].append((pose[:3], rotation))
+            seen.add(marker_id)
 
     subscription = node.create_subscription(Float64MultiArray, topic, on_poses, 1)
     try:
         deadline = monotonic() + TIMEOUT_SEC
-        while len(samples) < MARKER_SAMPLE_COUNT and rclpy.ok():
+        while rclpy.ok():
             remaining = deadline - monotonic()
             if remaining <= 0:
                 break
             rclpy.spin_once(node, timeout_sec=remaining)
+            for marker_id, records in samples.items():
+                if len(records) >= MARKER_SAMPLE_COUNT:
+                    positions, rotations = zip(*records)
+                    position = np.median(positions, axis=0)
+                    rotation = Rotation.concatenate(rotations).mean()
+                    node.get_logger().info(f"已从 {topic} 汇总标签 {marker_id} 的 {len(records)} 条有效位姿")
+                    return marker_id, make_pose(position, rotation)
     finally:
         node.destroy_subscription(subscription)
 
-    if len(samples) < MARKER_SAMPLE_COUNT:
-        if mismatched_frame is not None:
-            node.get_logger().error(f"{topic} 的坐标系为 {mismatched_frame}，要求 {CAMERA_FRAME}。")
-        node.get_logger().error(
-            f"{topic} 中标签 {target_id} 的有效位姿只收到 "
-            f"{len(samples)}/{MARKER_SAMPLE_COUNT} 条"
-        )
-        return None
-
-    positions, rotations = zip(*samples)
-    position = np.median(positions, axis=0)
-    rotation = Rotation.concatenate(rotations).mean()
-    node.get_logger().info(f"已从 {topic} 汇总标签 {target_id} 的 {MARKER_SAMPLE_COUNT} 条有效位姿")
-    return make_pose(position, rotation)
+    if mismatched_frame is not None:
+        node.get_logger().error(f"{topic} 的坐标系为 {mismatched_frame}，要求 {CAMERA_FRAME}。")
+    for marker_id, records in samples.items():
+        node.get_logger().error(f"{topic} 中标签 {marker_id} 的有效位姿只收到 {len(records)}/{MARKER_SAMPLE_COUNT} 条")
+    return None
 
 
 def box_markers(collision):
@@ -684,11 +695,14 @@ class BoxNode(Node):
     def __init__(self, sim=False):
         super().__init__("aruco_box_obstacle")
         self.sim = sim
-        self.marker_id = self.declare_parameter("marker_id", DEFAULT_MARKER_ID).value
+        requested = self.declare_parameter("marker_id", -1).value
+        self.marker_ids = DEFAULT_MARKER_IDS if requested == -1 else (requested,)
+        for marker_id in self.marker_ids:
+            if marker_id not in MARKER_CALIBRATIONS:
+                raise ValueError(f"标签 {marker_id} 未配置箱体标定参数")
+        self.select_marker(self.marker_ids[0])
         if self.sim:
-            self.marker_id = DEFAULT_MARKER_ID
             self.get_logger().info(f"--sim：使用标签 {self.marker_id} 的固定视觉数据，跳过识别定位；运动仍由 MoveIt 执行")
-        self.tag_frame = f"aruco_{self.marker_id}"
         self.tf_broadcaster = TransformBroadcaster(self)
         self.box_marker_pub = self.create_publisher(
             MarkerArray, BOX_MARKER_TOPIC, QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
@@ -698,8 +712,6 @@ class BoxNode(Node):
         self.frame_poses = {}
         self.box_collision = None
         self.grasp_boxes = {}
-        self.box_rotation_in_tag = Rotation.from_euler("XYZ", BOX_RPY_DEG, degrees=True)
-        self.box_center_in_tag = self.box_rotation_in_tag.apply(MARKER_TO_CENTER_M)
         self.tf_timer = self.create_timer(TF_PUBLISH_PERIOD_SEC, self.publish_tfs)
         self.scene_client = self.create_client(ApplyPlanningScene, "apply_planning_scene")
         self.ik_client = self.create_client(GetPositionIK, "compute_ik")
@@ -711,8 +723,18 @@ class BoxNode(Node):
         self.claw_publisher = self.create_publisher(Float32, CLAW_TOPIC, 10)
         self.mobile_speed_publisher = self.create_publisher(Twist, MOBILE_SPEED_TOPIC, 10)
 
+    def select_marker(self, marker_id):
+        self.marker_id = marker_id
+        self.tag_frame = f"aruco_{marker_id}"
+        self.box_rotation_in_tag, self.box_center_in_tag = box_transform_in_tag(marker_id)
+
     def read_marker(self):
-        return read_aruco_pose(self, self.marker_id)
+        result = read_marker_poses(self, self.marker_ids, MARKER_TOPIC)
+        if result is None:
+            return None
+        marker_id, pose = result
+        self.select_marker(marker_id)
+        return pose
 
     def marker_and_box(self, transform):
         tag_xyz = transform[:3, 3]
@@ -774,7 +796,7 @@ class BoxNode(Node):
         marker_rotation = box_rotation * self.box_rotation_in_tag.inv()
         return {SCENE_FRAME: (
             make_pose(SIM_MARKER_XYZ, marker_rotation),
-            make_pose(SIM_MARKER_XYZ + box_rotation.apply(MARKER_TO_CENTER_M), box_rotation),
+            make_pose(SIM_MARKER_XYZ + marker_rotation.apply(self.box_center_in_tag), box_rotation),
         )}
 
     def add_box(self):

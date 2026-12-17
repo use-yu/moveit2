@@ -9,12 +9,44 @@ from scipy.spatial.transform import Rotation
 import box as b
 
 
+class MarkerCalibrationTests(unittest.TestCase):
+    def test_marker_selection(self):
+        node = Mock()
+        layout = SimpleNamespace(dim=[SimpleNamespace(label=b.CAMERA_FRAME)])
+        def receive(*args, **kwargs):
+            data = []
+            for marker_id in next(frames):
+                data.extend([marker_id, 0., 1., 0., 0., 0., 1., float(marker_id)])
+            node.create_subscription.call_args.args[2](SimpleNamespace(layout=layout, data=data))
+
+        with patch.object(b, "MARKER_SAMPLE_COUNT", 2), patch.object(b.rclpy, "ok", return_value=True), \
+                patch.object(b.rclpy, "spin_once", side_effect=receive):
+            frames = iter([(0,), (1, 1), (1, 0)])
+            marker_id, pose = b.read_marker_poses(node, (0, 1), b.MARKER_TOPIC)
+            self.assertEqual((marker_id, pose.position.x), (0, 0.))
+            frames = iter([(0, 1), (1,)])
+            marker_id, pose = b.read_marker_poses(node, (0, 1), b.MARKER_TOPIC)
+            self.assertEqual((marker_id, pose.position.x), (1, 1.))
+            frames = iter([(0, 1), (0, 1)])
+            self.assertEqual(b.read_marker_pose(node, 1, b.MARKER_TOPIC).position.x, 1.)
+
+    def test_independent_marker_calibrations(self):
+        rotation, center = b.box_transform_in_tag(0)
+        with patch.dict(b.MARKER_CALIBRATIONS[1], MARKER_FROM_POS_M=(0.1, 0.2, 0.3), BOX_RPY_DEG=(0, 0, 90)):
+            r1, c1 = b.box_transform_in_tag(1)
+            expected = Rotation.from_euler("z", 90, degrees=True)
+            np.testing.assert_allclose(r1.as_matrix(), expected.as_matrix())
+            np.testing.assert_allclose(c1, expected.apply([0.1, 0.2, 0.3] - np.array(b.BOX_SIZE_M) / 2))
+            r0, c0 = b.box_transform_in_tag(0)
+            np.testing.assert_allclose(r0.as_matrix(), rotation.as_matrix())
+            np.testing.assert_allclose(c0, center)
+
+
 class RetreatTests(unittest.TestCase):
     def setUp(self):
         self.node = Mock()
         self.node.tag_frame = "aruco_0"
-        self.node.box_rotation_in_tag = Rotation.from_euler("XYZ", b.BOX_RPY_DEG, degrees=True)
-        self.node.box_center_in_tag = self.node.box_rotation_in_tag.apply(b.MARKER_TO_CENTER_M)
+        self.node.box_rotation_in_tag, self.node.box_center_in_tag = b.box_transform_in_tag(0)
         marker = b.make_pose([0.548, 0.002, 1.009], Rotation.from_euler("xyz", [6, -4, 3], degrees=True)
                              * b.LEVEL_ROTATION)
         pair = b.BoxNode.marker_and_box(self.node, b.pose_matrix(marker))

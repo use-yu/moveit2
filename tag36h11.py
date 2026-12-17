@@ -3,10 +3,10 @@
 实际测试相同尺寸AprilTag识别稳定性大于aruco
 注意不能贴透明胶带，反光，贴在平面上
 
-使用 AprilTag 3 检测 RealSense 彩色画面中的 tag36h11_0_50mm，发布 /tag36h11_poses。
+使用 AprilTag 3 检测 RealSense 彩色画面中的 50 mm tag36h11 标签（ID 0 和 1），发布 /tag36h11_poses。
 依赖 Python 绑定 pupil-apriltags，检测和位姿解算由 AprilTag 3 的 C 库完成。
 python3 tag36h11.py 实时显示，按 Q 或 Esc 退出。
-两种模式均每发布 10 次有效位姿打印一次当前帧的 AprilTag 解算结果。
+两种模式均按 ID 分别统计，每发布 10 次有效位姿打印一次当前帧的 AprilTag 解算结果。
 python3 tag36h11.py --test 固定相机和标签，处理 500 帧并统计位姿稳定性。
 跳过的帧和重复帧不计入 500 帧，实际处理但未识别的帧计为失败。
 标签坐标原点在中心，正视正放的标签时 X 向右、Y 向下、Z 指向标签内部。
@@ -87,7 +87,7 @@ import cv2
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-TAG_ID = 0
+TAG_IDS = (0, 1)
 TAG_SIZE_MM = 50.0  # 黑白交界处的边长，不含白边
 TEST_FRAMES = 500
 WIDTH, HEIGHT, FPS = 1920, 1080, 15
@@ -137,11 +137,15 @@ def detect(gray, detector, K):
     params = (K[0, 0], K[1, 1], K[0, 2], K[1, 2])
     tags = detector.detect(gray, estimate_tag_pose=True, camera_params=params,
                            tag_size=TAG_SIZE_MM / 1000)
-    matches = [tag for tag in tags if tag.tag_id == TAG_ID]
+    return {tag_id: select_tag(tags, tag_id) for tag_id in TAG_IDS}
+
+
+def select_tag(tags, tag_id):
+    matches = [tag for tag in tags if tag.tag_id == tag_id]
     if not matches:
         return None, "未检测到目标"
     if len(matches) > 1:
-        return None, "同帧有多个目标 ID"
+        return None, "同帧有多个相同 ID 的标签"
     tag = matches[0]
     if (not np.isfinite(tag.pose_R).all() or not np.isfinite(tag.pose_t).all()
             or tag.pose_t[2, 0] <= 0 or not np.isfinite(tag.pose_err)):
@@ -157,10 +161,10 @@ def reprojection_rmse(tag, K):
     return np.sqrt(np.mean(np.sum(residual ** 2, axis=1)))
 
 
-def report(samples, failures):
+def report(tag_id, samples, failures):
     count = len(samples)
     total = count + sum(failures.values())
-    print(f"tag36h11 ID {TAG_ID} 有效位姿 {count}/{total}（{count/total:.1%}），失败 {total-count} 帧")
+    print(f"tag36h11 ID {tag_id} 有效位姿 {count}/{total}（{count/total:.1%}），失败 {total-count} 帧")
     for reason, n in failures.items():
         print(f"{reason} {n} 帧")
     if not samples:
@@ -184,11 +188,12 @@ def run(pipeline, publisher, detector, K, maps, test):
     import rclpy
     from std_msgs.msg import Float64MultiArray, MultiArrayDimension
 
-    samples, failures = [], Counter()
+    samples = {tag_id: [] for tag_id in TAG_IDS}
+    failures = {tag_id: Counter() for tag_id in TAG_IDS}
     previous = None
     skipped = 0
     count = 0
-    published = 0
+    published = Counter()
     cv2.namedWindow(WINDOW, cv2.WINDOW_NORMAL)
     while rclpy.ok():
         color = pipeline.wait_for_frames().get_color_frame()
@@ -206,21 +211,19 @@ def run(pipeline, publisher, detector, K, maps, test):
         frame = np.asanyarray(color.get_data())
         if maps is not None:
             frame = cv2.remap(frame, *maps, cv2.INTER_LINEAR)
-        tag, reason = detect(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), detector, K)
-        if tag is None:
-            failures[reason] += 1
-        else:
+        results = detect(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), detector, K)
+        poses = []
+        for row, (tag_id, (tag, reason)) in enumerate(results.items()):
+            if tag is None:
+                if test:
+                    failures[tag_id][reason] += 1
+                continue
             xyz = tag.pose_t.ravel()
             rotation = Rotation.from_matrix(tag.pose_R)
-            msg = Float64MultiArray(data=[*xyz.tolist(), *rotation.as_quat().tolist(), float(TAG_ID)])
-            msg.layout.dim = [
-                MultiArrayDimension(label="camera_color_optical_frame", size=1, stride=8),
-                MultiArrayDimension(label="pose", size=8, stride=8),
-            ]
-            publisher.publish(msg)
-            published += 1
+            poses.extend([*xyz.tolist(), *rotation.as_quat().tolist(), float(tag_id)])
+            published[tag_id] += 1
             rotvec = rotation.as_rotvec()
-            log_pose = published % 10 == 0
+            log_pose = published[tag_id] % 10 == 0
             if test or log_pose:
                 rmse = reprojection_rmse(tag, K)
             if log_pose:
@@ -229,19 +232,28 @@ def run(pipeline, publisher, detector, K, maps, test):
                       f"旋转向量 (rad) {rotvec.round(6).tolist()}，板面倾角 {tilt:.2f}°，"
                       f"重投影 RMSE {rmse:.3f} px", flush=True)
             if test:
-                samples.append((xyz * 1000, tag.pose_R, rmse))
+                samples[tag_id].append((xyz * 1000, tag.pose_R, rmse))
             cv2.polylines(frame, [np.rint(tag.corners).astype(np.int32)], True, (0, 255, 0), 2)
             cv2.drawFrameAxes(frame, K, None, rotvec, xyz, TAG_SIZE_MM / 2000)
-            cv2.putText(frame, f"ID {TAG_ID} XYZ (mm) {np.round(xyz*1000, 2)}",
-                        (12, 70), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 0), 2)
+            cv2.putText(frame, f"ID {tag_id} XYZ (mm) {np.round(xyz*1000, 2)}",
+                        (12, 70 + row * 36), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 0), 2)
+        if poses:
+            msg = Float64MultiArray(data=poses)
+            msg.layout.dim = [
+                MultiArrayDimension(label="camera_color_optical_frame", size=len(poses) // 8, stride=len(poses)),
+                MultiArrayDimension(label="pose", size=8, stride=8),
+            ]
+            publisher.publish(msg)
         if test:
-            cv2.putText(frame, f"Frames {count}/{TEST_FRAMES} | Valid {len(samples)} | Skipped {skipped}",
+            valid = " | ".join(f"ID {i}: {len(samples[i])}" for i in TAG_IDS)
+            cv2.putText(frame, f"Frames {count}/{TEST_FRAMES} | Valid {valid} | Skipped {skipped}",
                         (12, 32), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 0), 2)
         cv2.imshow(WINDOW, frame)
         key = cv2.waitKey(1) & 255
         if test and count == TEST_FRAMES:
             print(f"实际处理 {count} 帧，按彩色帧编号统计跳过 {skipped} 帧（不计入识别失败）")
-            report(samples, failures)
+            for tag_id in TAG_IDS:
+                report(tag_id, samples[tag_id], failures[tag_id])
             break
         if key in (27, ord("q"), ord("Q")):
             if test:

@@ -12,7 +12,7 @@ from PIL import Image, ImageOps
 
 # ===== 用户配置 =====
 MARKER_TYPE = "tag36h11"  # "aruco" 或 "tag36h11"
-MARKER_ID = 0         # ArUco 为 0~49，tag36h11 为 0~586
+MARKER_ID = 3         # ArUco 为 0~49，tag36h11 为 0~586
 SIZE_MM = 50.0         # 黑框外边长（毫米），不含四周白边
 # ====================
 
