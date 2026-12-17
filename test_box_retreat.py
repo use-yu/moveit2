@@ -9,6 +9,69 @@ from scipy.spatial.transform import Rotation
 import box as b
 
 
+class RecognitionTests(unittest.TestCase):
+    def setUp(self):
+        self.node = Mock(sim=False, marker_ids=(0, 1))
+        self.node.move_to_recognition.side_effect = lambda *args: b.BoxNode.move_to_recognition(self.node, *args)
+        self.start = {"body_joint1": .08, "body_joint2": .2}
+
+    def test_recognition_after_body_arrival(self):
+        for command, lift in (("1", 0.), ("5", .15)):
+            with self.subTest(command=command), patch.object(b, "read_marker_poses", return_value={}) as detect:
+                node = self.node
+                node.reset_mock()
+                target = {"body_joint1": lift, "body_joint2": 0.}
+                node.read_joints.side_effect = [self.start, target]
+                def sample(*args):
+                    node.execute_trajectory.assert_called_once()
+                    self.assertEqual(node.read_joints.call_count, 2)
+                    return {}
+                detect.side_effect = sample
+                b.BoxNode.add_box(node, b.RECOGNITION_LIFT_M[command])
+                node.plan_joint_motion.assert_called_once_with(self.start, target, "body", b.TORSO_JOINTS)
+                node.validate_path.assert_called_once()
+                detect.assert_called_once()
+
+    def test_already_at_target(self):
+        self.node.read_joints.return_value = {"body_joint1": .15, "body_joint2": 0.}
+        with patch.object(b, "read_marker_poses", return_value={}) as detect:
+            b.BoxNode.add_box(self.node, .15)
+            self.node.plan_joint_motion.assert_not_called()
+            detect.assert_called_once()
+
+    def test_no_detection_after_cancel_collision_or_missed_target(self):
+        node = self.node
+        node.read_joints.return_value = self.start
+        with patch.object(b, "read_marker_poses") as detect:
+            b.BoxNode.add_box(node, .15, confirm=lambda _: False)
+            node.plan_joint_motion.assert_not_called()
+            node.validate_path.return_value = False
+            b.BoxNode.add_box(node, .15)
+            node.execute_trajectory.assert_not_called()
+            node.validate_path.return_value = True
+            b.BoxNode.add_box(node, .15)
+            node.execute_trajectory.assert_called_once()
+            detect.assert_not_called()
+
+
+class TableTests(unittest.TestCase):
+    def test_table_bounds(self):
+        for thickness, bottom in ((.01, .75), (.07, .69)):
+            with self.subTest(thickness=thickness), patch.object(b, "TABLE_SIZE_M", (.70, 2., thickness)):
+                node = Mock()
+                b.BoxNode.add_table(node)
+                node.apply_scene.assert_called_once()
+                table, = node.apply_scene.call_args.args
+                self.assertEqual(table.header.frame_id, "moveit_base_link")
+                self.assertEqual(table.operation, b.CollisionObject.ADD)
+                slab, = table.primitives
+                self.assertEqual(slab.type, b.SolidPrimitive.BOX)
+                center = b.position_xyz(table.pose)
+                half = np.array(slab.dimensions) / 2
+                np.testing.assert_allclose(center - half, [.40, -1., bottom])
+                np.testing.assert_allclose(center + half, [1.10, 1., .76])
+
+
 class MarkerCalibrationTests(unittest.TestCase):
     def test_marker_selection(self):
         node = Mock()
@@ -22,11 +85,12 @@ class MarkerCalibrationTests(unittest.TestCase):
         with patch.object(b, "MARKER_SAMPLE_COUNT", 2), patch.object(b.rclpy, "ok", return_value=True), \
                 patch.object(b.rclpy, "spin_once", side_effect=receive):
             frames = iter([(0,), (1, 1), (1, 0)])
-            marker_id, pose = b.read_marker_poses(node, (0, 1), b.MARKER_TOPIC)
-            self.assertEqual((marker_id, pose.position.x), (0, 0.))
-            frames = iter([(0, 1), (1,)])
-            marker_id, pose = b.read_marker_poses(node, (0, 1), b.MARKER_TOPIC)
-            self.assertEqual((marker_id, pose.position.x), (1, 1.))
+            poses = b.read_marker_poses(node, (0, 1), b.MARKER_TOPIC)
+            self.assertEqual({i: p.position.x for i, p in poses.items()}, {0: 0., 1: 1.})
+            frames = iter([(1,), (1,)])
+            self.assertEqual(list(b.read_marker_poses(node, (0, 1), b.MARKER_TOPIC)), [1])
+            frames = iter([(0,), (0, 1), (1,)])
+            self.assertEqual(list(b.read_marker_poses(node, (0, 1), b.MARKER_TOPIC)), [0, 1])
             frames = iter([(0, 1), (0, 1)])
             self.assertEqual(b.read_marker_pose(node, 1, b.MARKER_TOPIC).position.x, 1.)
 
@@ -45,15 +109,46 @@ class MarkerCalibrationTests(unittest.TestCase):
 class RetreatTests(unittest.TestCase):
     def setUp(self):
         self.node = Mock()
-        self.node.tag_frame = "aruco_0"
-        self.node.box_rotation_in_tag, self.node.box_center_in_tag = b.box_transform_in_tag(0)
+        self.node.scene_boxes = {}
+        self.node.select_marker.side_effect = lambda i: b.BoxNode.select_marker(self.node, i)
+        self.node.select_marker(0)
         marker = b.make_pose([0.548, 0.002, 1.009], Rotation.from_euler("xyz", [6, -4, 3], degrees=True)
                              * b.LEVEL_ROTATION)
         pair = b.BoxNode.marker_and_box(self.node, b.pose_matrix(marker))
-        self.assertTrue(b.BoxNode.apply_box(self.node, *pair, dict.fromkeys(b.GRASP_BASE_FRAMES, pair[1])))
+        self.assertTrue(b.BoxNode.apply_box(self.node, *pair, dict.fromkeys(b.GRASP_BASE_FRAMES, pair[1]), {}))
         self.starts = {frame: b.shifted_pose(self.node.frame_poses[frame], [0, 0, b.LIFT_M])
                        for _, _, frame, _ in b.ARMS}
         self.path = b.RigidRetreat(self.starts)
+
+    def test_highest_marker_and_scene_obstacles(self):
+        node = self.node
+        identity = b.make_pose([0, 0, 0], Rotation.identity())
+        node.forward_poses.side_effect = lambda state, links: dict.fromkeys(links, identity)
+        node.marker_and_box.side_effect = lambda matrix: b.BoxNode.marker_and_box(node, matrix)
+        # 相机深度越小，基坐标系下越高。
+        camera = b.pose_matrix(b.make_pose([0, 0, 2], Rotation.from_euler("x", np.pi)))
+        detections = {i: b.make_pose([0, 0, z], Rotation.identity()) for i, z in enumerate((1.5, .8))}
+        with patch.object(b, "load_extrinsics", return_value=(camera, 0.)), \
+                patch.dict(b.MARKER_CALIBRATIONS[0], MARKER_FROM_POS_M=np.array(b.BOX_SIZE_M) / 2):
+            poses, grasps, others = b.BoxNode.box_poses(node, detections, {b.HEAD_JOINT: 0.})
+        self.assertEqual(node.marker_id, 1)
+        self.assertAlmostEqual(poses[b.SCENE_FRAME][0].position.z, 1.2)
+        self.assertAlmostEqual(others[0].position.z, .5)
+        node.apply_scene.side_effect = lambda *args: b.BoxNode.apply_scene(node, *args)
+        future = node.scene_client.call_async.return_value
+        future.exception.return_value = None
+        future.result.return_value.success = True
+        with patch.object(b.rclpy, "spin_until_future_complete"):
+            self.assertTrue(b.BoxNode.apply_box(node, *poses[b.SCENE_FRAME], grasps, others))
+            self.assertEqual(set(node.scene_boxes), {b.BOX_ID, "aruco_box_0"})
+            regions = [m for m in node.box_regions.markers if m.action == b.Marker.ADD]
+            self.assertEqual(len({(m.ns, m.id) for m in regions}), len(regions))
+            node.apply_scene(b.CollisionObject(id=b.BOX_ID, operation=b.CollisionObject.REMOVE))
+            self.assertEqual(set(node.scene_boxes), {"aruco_box_0"})
+            self.assertTrue(b.BoxNode.apply_box(node, *poses[b.SCENE_FRAME], grasps, {}))
+            self.assertEqual(set(node.scene_boxes), {b.BOX_ID})
+            node.apply_scene(b.CollisionObject(operation=b.CollisionObject.REMOVE))
+            self.assertFalse(node.scene_boxes)
 
     def test_each_arm_uses_its_own_calibration(self):
         identity = b.make_pose([0, 0, 0], Rotation.identity())
@@ -65,8 +160,8 @@ class RetreatTests(unittest.TestCase):
             "right": b.pose_matrix(b.make_pose([0, -.004, 0], Rotation.from_euler("x", -.008))),
         }
         with patch.object(b, "load_extrinsics", side_effect=lambda arm, base: (transforms[arm], 0.)):
-            poses, boxes = b.BoxNode.box_poses(self.node, marker, {b.HEAD_JOINT: 0.})
-        b.BoxNode.apply_box(self.node, *poses[b.SCENE_FRAME], boxes)
+            poses, boxes, others = b.BoxNode.box_poses(self.node, {0: marker}, {b.HEAD_JOINT: 0.})
+        b.BoxNode.apply_box(self.node, *poses[b.SCENE_FRAME], boxes, others)
         self.node.pregrasp_candidates.return_value = []
         b.BoxNode.plan_box_pick(self.node, {}, self.node.box_collision, [])
         pregrasp = self.node.pregrasp_candidates.call_args.args[1]
@@ -95,6 +190,19 @@ class RetreatTests(unittest.TestCase):
         self.starts["l_box_grasp"].position.z = .72
         self.assertIsNone(b.BoxNode.plan_box_transfers(self.node, {}, self.starts, moves[2:]))
         self.node.cartesian_candidates.assert_not_called()
+
+    def test_high_release_only_changes_descent(self):
+        high = b.BoxNode.box_transfer_moves(self.node, b.HIGH_RELEASE_Z_M)
+        normal = b.BoxNode.box_transfer_moves(self.node)
+        self.assertEqual(high[:2] + high[3:], normal[:2] + normal[3:])
+        self.node.cartesian_candidates.return_value = []
+        for pose, z in zip(self.starts.values(), (1.104, 1.110)):
+            pose.position.z = z
+        for moves, distance in ((high, .084), (normal, .379)):
+            b.BoxNode.plan_box_transfers(self.node, {}, self.starts, moves[2:])
+            targets = self.node.cartesian_candidates.call_args.args[2]
+            for frame, pose in targets.items():
+                self.assertAlmostEqual(self.starts[frame].position.z - pose.position.z, distance)
 
     def test_level_target_and_rigid_motion(self):
         heights = [p.position.z for p in self.starts.values()]

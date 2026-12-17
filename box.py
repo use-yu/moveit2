@@ -6,26 +6,33 @@
   source /home/ws_moveit/install/setup.bash
   cd /home/ws_moveit/src
 
-实际识别（需有 /tag36h11_poses 数据，默认识别 0、1，先收满 10 条的标签优先，同帧按配置顺序选择）：
+实际识别（需有 /tag36h11_poses 数据，默认识别 0、1，每个采满 10 条的标签建立一个障碍物，抓取 moveit_base_link 下标签中心最高的箱体）：
   python3 box.py --interactive
 仅使用标签 1 的贴标位置和角度：
   python3 box.py --interactive --ros-args -p marker_id:=1
 仿真（请先启动 MoveIt 仿真环境，--sim 仅替换视觉数据，仍会执行运动）：
   python3 box.py --sim --interactive
 
-菜单：1 识别并添加箱体，2 规划并执行抱箱，3 添加后墙，0 清除障碍物，q 退出。
---interactive 会在抱箱、底盘移动和返程动作前等待回车确认。
+菜单：1 腰部和升降归零后识别，5 腰部归零、升降到 0.15 m 后识别。
+2 规划并执行抱箱，3 添加桌板，4 按高位松爪高度规划并执行抱箱，0 清除障碍物，q 退出。
+--interactive 会在识别位运动、抱箱、底盘移动和返程动作前等待回车确认。
 
-输入 1 后，在另一终端查看实际标签坐标：
+输入 1 或 5 后，在另一终端查看实际标签坐标：
   ros2 run tf2_ros tf2_echo moveit_base_link aruco_0
 
 胸板节点启动命令：
   ros2 run pkg_driver_control_v2 chest_board_node
+不行
+标签 0 AprilTag 原始位姿（相机光学坐标系）XYZ (m) [0.040267, -0.116207, 0.437674]，旋转向量 (rad) [0.666588, 0.635021, -1.475643]，板面倾角 47.71°，重投影 RMSE 0.207 px
+可以：
+标签 0 AprilTag 原始位姿（相机光学坐标系）XYZ (m) [0.040122, -0.067038, 0.490076]，旋转向量 (rad) [0.669092, 0.651232, -1.472273]，板面倾角 48.40°，重投影 RMSE 0.123 px
+
 """
 import argparse
 import bisect
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
+from dataclasses import dataclass
 import json
 import math
 from math import ceil, isfinite
@@ -76,9 +83,10 @@ SCENE_FRAME = "moveit_base_link"
 TARGET_FRAMES = (SCENE_FRAME, "SJ", "YB")
 BOX_ID = "aruco_box"
 BOX_MARKER_TOPIC = "/g01_box_regions"
-REAR_WALL_ID = "rear_wall"
-REAR_WALL_SIZE_M = (0.10, 3.0, 2.5)
-REAR_WALL_CLEARANCE_M = 0.5
+TABLE_ID = "box_table"
+TABLE_SIZE_M = (0.70, 2.0, 0.07)  # X 进深、Y 长度、Z 厚度，沿 Y 居中
+TABLE_NEAR_X_M = 0.40  # 桌板近边在基坐标系中的 X 坐标
+TABLE_TOP_Z_M = 0.76   # 桌板上表面高度，基坐标系 Z=0 为地面
 TF_PUBLISH_PERIOD_SEC = 0.1
 # ===== 箱体与二维码配置（长度单位 m，角度单位 °）=====
 # 箱体局部坐标系的 X、Y、Z 尺寸和单侧保护量。
@@ -139,6 +147,7 @@ ARMS = (
 GRASP_BASE_FRAMES = {frame: f"{link[0]}_base_link" for _, link, frame, _ in ARMS}
 ARM_JOINTS = tuple(f"{side}_arm_joint{i}" for side in "lr" for i in range(1, 7))
 TORSO_JOINTS = ("body_joint1", "body_joint2")
+RECOGNITION_LIFT_M = {"1": 0.0, "5": 0.15}  # 升降绝对位置，腰部均为 0 rad
 BODY_JOINTS = ("base_joint1", "base_joint2", "body_joint1", "body_joint2", "head_joint")
 LINEAR_JOINTS = ("base_joint1", "body_joint1")
 # Shared parameters copied from grasp_actor.py input 7.
@@ -149,7 +158,7 @@ PLAN_TIME_SEC = 10.0
 IK_TIMEOUT_SEC = 0.005
 SVC_COMPUTE_IK = "compute_ik"
 SVC_CARTESIAN_PATH = "compute_cartesian_path"
-ARM_SPEED_SCALE = 0.3  # 所有抱箱和返程阶段共用的速度缩放系数
+ARM_SPEED_SCALE = 0.7  # 所有抱箱和返程阶段共用的速度缩放系数
 UNLOAD_PLACE_POSITION_TOLERANCE = 0.001
 UNLOAD_PLACE_ORIENTATION_TOLERANCE = math.radians(0.1)
 UNLOAD_PLACE_ARM_IK_ATTEMPTS = 200
@@ -188,8 +197,9 @@ MOBILE_SPEED_TOPIC = "/mobile_set_speed"
 MOBILE_SPEED_Y_MPS = -0.05
 MOBILE_SPEED_DURATION_SEC = 6
 MOBILE_SPEED_RATE_HZ = 10
-# 较低 TCP 在 Z=1.104 m 时下降 37.9 cm，松爪后的动作固定。
-RELEASE_Z_M = 1.104 - 0.379
+# 较低 TCP 的松爪目标高度，松爪后的动作固定。
+RELEASE_Z_M = 1.104 - 0.379       # 输入 2
+HIGH_RELEASE_Z_M = 1.104 - 0.084  # 输入 4
 POST_RELEASE_LOWER_M = 0.037
 SPREAD_M = 0.08
 CARTESIAN_STEP_M = CART_EEF_STEP
@@ -237,9 +247,13 @@ def pose_matrix(pose):
     return matrix
 
 
-def placement_distance(poses):
-    heights = [poses[frame].position.z for _, _, frame, _ in ARMS]
-    return min(heights) - RELEASE_Z_M if all(map(isfinite, heights)) else math.nan
+@dataclass(frozen=True)
+class LowerToHeight:
+    release_z_m: float
+
+    def distance(self, poses):
+        heights = [poses[frame].position.z for _, _, frame, _ in ARMS]
+        return min(heights) - self.release_z_m if all(map(isfinite, heights)) else math.nan
 
 
 class RigidRetreat:
@@ -603,11 +617,11 @@ def merge_dual_arm_cartesian_trajectories(
 
 def read_marker_pose(node, target_id, topic):
     result = read_marker_poses(node, (target_id,), topic)
-    return result[1] if result is not None else None
+    return result.get(target_id)
 
 
 def read_marker_poses(node, target_ids, topic):
-    """按 ID 分开采样，返回先收满样本的标签 ID 和位姿。"""
+    """按 ID 分开采样，返回所有采满样本的标签位姿。"""
     samples = {i: [] for i in target_ids}
     mismatched_frame = None
 
@@ -640,21 +654,45 @@ def read_marker_poses(node, target_ids, topic):
             if remaining <= 0:
                 break
             rclpy.spin_once(node, timeout_sec=remaining)
-            for marker_id, records in samples.items():
-                if len(records) >= MARKER_SAMPLE_COUNT:
-                    positions, rotations = zip(*records)
-                    position = np.median(positions, axis=0)
-                    rotation = Rotation.concatenate(rotations).mean()
-                    node.get_logger().info(f"已从 {topic} 汇总标签 {marker_id} 的 {len(records)} 条有效位姿")
-                    return marker_id, make_pose(position, rotation)
+            # 只等待实际出现过的标签，避免单标签场景每次都等到超时。
+            if any(samples.values()) and all(not rows or len(rows) >= MARKER_SAMPLE_COUNT for rows in samples.values()):
+                break
     finally:
         node.destroy_subscription(subscription)
 
-    if mismatched_frame is not None:
-        node.get_logger().error(f"{topic} 的坐标系为 {mismatched_frame}，要求 {CAMERA_FRAME}。")
+    poses = {}
     for marker_id, records in samples.items():
-        node.get_logger().error(f"{topic} 中标签 {marker_id} 的有效位姿只收到 {len(records)}/{MARKER_SAMPLE_COUNT} 条")
-    return None
+        if len(records) < MARKER_SAMPLE_COUNT:
+            if records:
+                node.get_logger().warning(f"标签 {marker_id} 样本不足 {len(records)}/{MARKER_SAMPLE_COUNT}，跳过")
+            continue
+        positions, rotations = zip(*records)
+        position = np.median(positions, axis=0)
+        rotation = Rotation.concatenate(rotations).mean()
+        poses[marker_id] = make_pose(position, rotation)
+        node.get_logger().info(f"已从 {topic} 汇总标签 {marker_id} 的 {len(records)} 条有效位姿")
+    if not poses:
+        if mismatched_frame is not None:
+            node.get_logger().error(f"{topic} 的坐标系为 {mismatched_frame}，要求 {CAMERA_FRAME}。")
+        node.get_logger().error(f"{topic} 中没有目标标签采满 {MARKER_SAMPLE_COUNT} 条有效位姿")
+    return poses
+
+
+def marker_and_box_poses(transform, rotation_in_tag, center_in_tag):
+    tag_xyz = transform[:3, 3]
+    tag_rotation = Rotation.from_matrix(transform[:3, :3])
+    center = tag_xyz + tag_rotation.apply(center_in_tag)
+    return make_pose(tag_xyz, tag_rotation), make_pose(center, tag_rotation * rotation_in_tag)
+
+
+def box_collision_object(object_id, pose):
+    collision = CollisionObject(id=object_id, operation=CollisionObject.ADD)
+    collision.header.frame_id = SCENE_FRAME
+    collision.pose = pose
+    dimensions = [round(size + 2 * padding, 3) for size, padding in zip(BOX_SIZE_M, PADDING_PER_SIDE_M)]
+    collision.primitives = [SolidPrimitive(type=SolidPrimitive.BOX, dimensions=dimensions)]
+    collision.primitive_poses = [make_pose((0.0, 0.0, 0.0), Rotation.identity())]
+    return collision
 
 
 def box_markers(collision):
@@ -668,7 +706,7 @@ def box_markers(collision):
     size = list(BOX_SIZE_M)
 
     def add_region(name, index, offset, rgb):
-        marker = Marker(ns=name, id=index, type=Marker.CUBE, action=Marker.ADD)
+        marker = Marker(ns=f"{collision.id}/{name}", id=index, type=Marker.CUBE, action=Marker.ADD)
         marker.header = collision.header
         marker.pose = shifted_pose(collision.pose, rotation.apply(offset))
         marker.scale = Vector3(x=size[0], y=size[1], z=size[2])
@@ -707,6 +745,7 @@ class BoxNode(Node):
         self.box_marker_pub = self.create_publisher(
             MarkerArray, BOX_MARKER_TOPIC, QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
         )
+        self.scene_boxes = {}
         self.box_regions = None
         self.region_timer = self.create_timer(1.0, self.refresh_box_regions)
         self.frame_poses = {}
@@ -728,21 +767,10 @@ class BoxNode(Node):
         self.tag_frame = f"aruco_{marker_id}"
         self.box_rotation_in_tag, self.box_center_in_tag = box_transform_in_tag(marker_id)
 
-    def read_marker(self):
-        result = read_marker_poses(self, self.marker_ids, MARKER_TOPIC)
-        if result is None:
-            return None
-        marker_id, pose = result
-        self.select_marker(marker_id)
-        return pose
-
     def marker_and_box(self, transform):
-        tag_xyz = transform[:3, 3]
-        tag_rotation = Rotation.from_matrix(transform[:3, :3])
-        center = tag_xyz + tag_rotation.apply(self.box_center_in_tag)
-        return make_pose(tag_xyz, tag_rotation), make_pose(center, tag_rotation * self.box_rotation_in_tag)
+        return marker_and_box_poses(transform, self.box_rotation_in_tag, self.box_center_in_tag)
 
-    def box_poses(self, camera_marker, joints):
+    def box_poses(self, camera_markers, joints):
         log = self.get_logger()
         links = [HEAD_LINK, *GRASP_BASE_FRAMES.values(), *TARGET_FRAMES[1:]]
         current = self.forward_poses(joints, links)
@@ -751,11 +779,8 @@ class BoxNode(Node):
             return None
 
         scene_from_head = pose_matrix(current[HEAD_LINK])
-        camera_from_marker = pose_matrix(camera_marker)
-        arm_poses = {}
-        scene_from_markers = {}
-        grasp_boxes = {}
-        for grasp_frame, base_frame in GRASP_BASE_FRAMES.items():
+        base_from_camera = {}
+        for base_frame in GRASP_BASE_FRAMES.values():
             arm = "left" if base_frame == "l_base_link" else "right"
             try:
                 calibrated_base_from_camera, calibrated_angle = load_extrinsics(arm, base_frame)
@@ -777,18 +802,34 @@ class BoxNode(Node):
                 return None
 
             head_from_camera = np.linalg.solve(calibrated_base_from_head, calibrated_base_from_camera)
-            base_from_marker = base_from_head @ head_from_camera @ camera_from_marker
-            arm_poses[base_frame] = self.marker_and_box(base_from_marker)
-            scene_from_markers[base_frame] = scene_from_base @ base_from_marker
-            grasp_boxes[grasp_frame] = self.marker_and_box(scene_from_markers[base_frame])[1]
+            base_from_camera[base_frame] = base_from_head @ head_from_camera
             log.info(f"{base_frame} 使用头部标定角 {calibrated_angle:.6f} rad，实测角 {joints[HEAD_JOINT]:.6f} rad。")
 
-        # 保留单个场景碰撞箱和标签 TF，采用右臂标定结果。规划目标使用各臂自己的结果。
-        scene_from_marker = scene_from_markers["r_base_link"]
+        # 与场景碰撞箱和标签 TF 一致，用右臂标定将所有标签中心转换到机器人基坐标系。
+        scene_from_camera = pose_matrix(current["r_base_link"]) @ base_from_camera["r_base_link"]
+        transforms = {i: scene_from_camera @ pose_matrix(pose) for i, pose in camera_markers.items()}
+        heights = {i: transform[2, 3] for i, transform in transforms.items()}
+        marker_id = max(heights, key=heights.get)
+        self.select_marker(marker_id)
+        summary = "，".join(f"标签 {i} Z={z:.4f} m" for i, z in heights.items())
+        log.info(f"[{SCENE_FRAME}] {summary}，选择标签 {marker_id}")
+
+        camera_from_marker = pose_matrix(camera_markers[marker_id])
+        scene_from_marker = transforms[marker_id]
+        other_boxes = {}
+        for i, transform in transforms.items():
+            if i != marker_id:
+                other_boxes[i] = marker_and_box_poses(transform, *box_transform_in_tag(i))[1]
+        arm_poses = {}
+        grasp_boxes = {}
+        for grasp_frame, base_frame in GRASP_BASE_FRAMES.items():
+            base_from_marker = base_from_camera[base_frame] @ camera_from_marker
+            arm_poses[base_frame] = self.marker_and_box(base_from_marker)
+            grasp_boxes[grasp_frame] = self.marker_and_box(pose_matrix(current[base_frame]) @ base_from_marker)[1]
         poses = {SCENE_FRAME: self.marker_and_box(scene_from_marker), **arm_poses}
         for frame in TARGET_FRAMES[1:]:
             poses[frame] = self.marker_and_box(np.linalg.solve(pose_matrix(current[frame]), scene_from_marker))
-        return poses, grasp_boxes
+        return poses, grasp_boxes, other_boxes
 
     def simulated_box_poses(self):
         box_rotation = Rotation.from_quat(SIM_BOX_XYZW)
@@ -799,25 +840,66 @@ class BoxNode(Node):
             make_pose(SIM_MARKER_XYZ + marker_rotation.apply(self.box_center_in_tag), box_rotation),
         )}
 
-    def add_box(self):
+    def move_to_recognition(self, lift_m, confirm):
+        target = {"body_joint1": lift_m, "body_joint2": 0.0}
+        label = f"移动到识别位（腰部 0°，升降 {lift_m:g} m）"
+        log = self.get_logger()
+
+        def arrived(state):
+            return (abs(state["body_joint1"] - lift_m) <= 0.001
+                    and abs(state["body_joint2"]) <= math.radians(0.1))
+
+        current = self.read_joints()
+        if current is None:
+            return False
+        if arrived(current):
+            return True
+        if confirm is not None:
+            if not confirm(f"按回车{label}，输入 q 退出："):
+                return False
+            current = self.read_joints()
+            if current is None:
+                return False
+            if arrived(current):
+                return True
+        trajectory = self.plan_joint_motion(current, target, "body", TORSO_JOINTS)
+        if trajectory is None or not self.validate_path(trajectory, current):
+            log.error("识别位运动规划或碰撞检查失败，停止识别")
+            return False
+        if not self.execution_client.wait_for_server(timeout_sec=TIMEOUT_SEC):
+            log.error("execute_trajectory 动作服务不可用")
+            return False
+        if not self.execute_trajectory(trajectory, label, current):
+            return False
+        measured = self.read_joints()
+        if measured is None or not arrived(measured):
+            log.error("升降或腰部未到达识别位，停止识别")
+            return False
+        return True
+
+    def add_box(self, lift_m=0.0, confirm=None):
         if not self.scene_client.wait_for_service(timeout_sec=TIMEOUT_SEC):
             self.get_logger().error("MoveIt 的 apply_planning_scene 服务不可用")
             return
 
+        if not self.move_to_recognition(lift_m, confirm):
+            return
+
         if self.sim:
+            other_boxes = {}
             poses = self.simulated_box_poses()
             grasp_boxes = {frame: poses[SCENE_FRAME][1] for frame in GRASP_BASE_FRAMES}
         else:
-            detection = self.read_marker()
-            if detection is None:
+            detections = read_marker_poses(self, self.marker_ids, MARKER_TOPIC)
+            if not detections:
                 return
             joints = self.read_joints()
             if joints is None:
                 return
-            result = self.box_poses(detection, joints)
+            result = self.box_poses(detections, joints)
             if result is None:
                 return
-            poses, grasp_boxes = result
+            poses, grasp_boxes, other_boxes = result
         for frame, (marker_pose, pose) in poses.items():
             tag = marker_pose.position
             p = pose.position
@@ -841,25 +923,26 @@ class BoxNode(Node):
             angle = math.degrees(math.acos(min(1.0, abs(component))))
             print(f"     +{axis}      |        {nearest}        | {angle:.2f}°")
 
-        if self.apply_box(*poses[SCENE_FRAME], grasp_boxes):
+        if self.apply_box(*poses[SCENE_FRAME], grasp_boxes, other_boxes):
             if self.box_marker_pub.get_subscription_count() == 0:
                 self.get_logger().warning(
                     f"未检测到分区显示订阅，请在 RViz 添加 MarkerArray，话题选择 {BOX_MARKER_TOPIC}。")
-            print(f"{GREEN}已更新箱体障碍物 {BOX_ID}，发布 TF {SCENE_FRAME} → "
+            print(f"{GREEN}已更新 {len(self.scene_boxes)} 个箱体障碍物，抓取标签 {self.marker_id}，发布 TF {SCENE_FRAME} → "
                   f"{', '.join(self.frame_poses)}{RESET}")
 
-    def apply_box(self, marker_pose, box_pose, grasp_boxes):
-        collision = CollisionObject(id=BOX_ID, operation=CollisionObject.ADD)
-        collision.header.frame_id = SCENE_FRAME
-        collision.pose = box_pose
-        dimensions = [
-            round(size + 2 * padding, 3) for size, padding in zip(BOX_SIZE_M, PADDING_PER_SIDE_M)
-        ]
-        collision.primitives = [SolidPrimitive(type=SolidPrimitive.BOX, dimensions=dimensions)]
-        primitive_pose = make_pose((0.0, 0.0, 0.0), Rotation.identity())
-        collision.primitive_poses = [primitive_pose]
-
-        if not self.apply_scene(collision):
+    def apply_box(self, marker_pose, box_pose, grasp_boxes, other_boxes):
+        # 抓取流程只移除 BOX_ID，其他箱体在接近、搬运和返程时保留。
+        collision = box_collision_object(BOX_ID, box_pose)
+        boxes = {BOX_ID: collision}
+        for marker_id, pose in other_boxes.items():
+            object_id = f"{BOX_ID}_{marker_id}"
+            boxes[object_id] = box_collision_object(object_id, pose)
+        stale = [CollisionObject(id=key, operation=CollisionObject.REMOVE)
+                 for key in self.scene_boxes if key not in boxes]
+        if not self.apply_scene(*stale, *boxes.values()):
+            self.box_collision = None
+            self.grasp_boxes.clear()
+            self.frame_poses.clear()
             return False
         self.box_collision = collision
         self.grasp_boxes = grasp_boxes
@@ -1114,7 +1197,7 @@ class BoxNode(Node):
         )
         return solutions
 
-    def plan_pregrasp(self, current, target, group, names):
+    def plan_joint_motion(self, current, target, group, names):
         # The plan-only branch of grasp_actor._move_once.
         log = self.get_logger()
         if not self.plan_client.wait_for_server(timeout_sec=10.0):
@@ -1516,7 +1599,7 @@ class BoxNode(Node):
             request.robot_state = robot_state(state)
             result = self.call_service(self.validity_client, request)
             if result is None or not result.valid:
-                self.get_logger().error(f"双臂合并轨迹状态 {index} 未通过场景碰撞检查")
+                self.get_logger().error(f"轨迹状态 {index} 未通过场景碰撞检查")
                 return False
             if retreat is not None:
                 pair = self.tcp_poses(state)
@@ -1534,7 +1617,7 @@ class BoxNode(Node):
         if self.apply_scene(collision):
             return True
         self.box_collision = None
-        self.get_logger().error("箱体碰撞体恢复失败，请输入 1 重新识别")
+        self.get_logger().error("箱体碰撞体恢复失败，请输入 1 或 5 重新识别")
         return False
 
     def pregrasp_candidates(self, current, pregrasp):
@@ -1624,15 +1707,15 @@ class BoxNode(Node):
                 return False
         return True
 
-    def box_transfer_moves(self):
+    def box_transfer_moves(self, release_z_m=RELEASE_Z_M):
         marker = self.frame_poses.get(self.tag_frame)
         if marker is None:
-            self.get_logger().error(f"缺少 {self.tag_frame} 坐标，请重新输入 1 识别箱体")
+            self.get_logger().error(f"缺少 {self.tag_frame} 坐标，请重新输入 1 或 5 识别箱体")
             return None
         return (
             (f"双臂抬升 {LIFT_M * 100:g} cm", ((0.0, 0.0, LIFT_M),) * len(ARMS)),
             ("双臂约束后退并调平", None),  # 按规划的抬升终点计算后退目标
-            (f"双臂直线下降至较低 TCP 高度 {RELEASE_Z_M:.3f} m", placement_distance),
+            (f"双臂直线下降至较低 TCP 高度 {release_z_m:.3f} m", LowerToHeight(release_z_m)),
             (f"双臂再下降 {POST_RELEASE_LOWER_M * 100:g} cm",
              ((0.0, 0.0, -POST_RELEASE_LOWER_M),) * len(ARMS)),
             (f"双臂各张开 {SPREAD_M * 100:g} cm", ((0.0, SPREAD_M, 0.0), (0.0, -SPREAD_M, 0.0))),
@@ -1642,8 +1725,8 @@ class BoxNode(Node):
         if not moves:
             return []
         label, offsets = moves[0]
-        if offsets is placement_distance:
-            lower = placement_distance(starts)
+        if isinstance(offsets, LowerToHeight):
+            lower = offsets.distance(starts)
             if not isfinite(lower) or lower <= 0:
                 self.get_logger().error("较低 TCP 高度无效或未高于松爪高度，无法规划下降")
                 return None
@@ -1688,7 +1771,7 @@ class BoxNode(Node):
                 continue
             log.info(f"[unload] {label}：左右直线和同步碰撞检查均通过，已缓存同步轨迹")
             started = monotonic()
-            preparation = self.plan_pregrasp(current, target, group, names)
+            preparation = self.plan_joint_motion(current, target, group, names)
             used_ms = (monotonic() - started) * 1000
             log.info(f"[unload] {label}: {used_ms:.1f} ms "
                      f"({'planned' if preparation is not None else 'failed'})")
@@ -1826,10 +1909,11 @@ class BoxNode(Node):
                 f"后退目标（{SCENE_FRAME}）：X={RETREAT_X_M:.4f}，"
                 f"左右 Y=±{retreat.span / 2:.4f}，Z={retreat.end[2]:.4f} m"
             )
-        elif moves[0][1] is placement_distance:
-            lower = placement_distance(starts)
+        elif isinstance(moves[0][1], LowerToHeight):
+            descent = moves[0][1]
+            lower = descent.distance(starts)
             self.get_logger().info(
-                f"较低 TCP 实测 Z={lower + RELEASE_Z_M:.4f} m，双臂同步下降 {lower * 100:.2f} cm"
+                f"较低 TCP 实测 Z={lower + descent.release_z_m:.4f} m，双臂同步下降 {lower * 100:.2f} cm"
             )
         refreshed = self.plan_box_transfers(actual, starts, moves)
         if refreshed is None:
@@ -1909,12 +1993,12 @@ class BoxNode(Node):
                 if not self.spin_for(CLAW_SETTLE_SEC):
                     return
 
-    def pick_box(self, confirm=None):
+    def pick_box(self, confirm=None, release_z_m=RELEASE_Z_M):
         collision = self.box_collision
         if collision is None:
-            self.get_logger().error("请先输入 1 识别并添加箱体")
+            self.get_logger().error("请先输入 1 或 5 识别并添加箱体")
             return
-        moves = self.box_transfer_moves()
+        moves = self.box_transfer_moves(release_z_m)
         if moves is None:
             return
         self.command_claw(CLAW_OPEN)
@@ -1926,7 +2010,7 @@ class BoxNode(Node):
             self.get_logger().error("抱箱和放箱路径未全部通过规划检查")
             return
         planned_z = min(p.position.z for p in stages[3][3][1].values())
-        self.get_logger().info(f"规划后退终点 Z={planned_z:.4f} m，双臂下降 {(planned_z - RELEASE_Z_M) * 100:.2f} cm")
+        self.get_logger().info(f"规划后退终点 Z={planned_z:.4f} m，双臂下降 {(planned_z - release_z_m) * 100:.2f} cm")
         print(f"{GREEN}预备、接近、抬升、后退、下降、再下降、张开共 {len(stages)} 段路径均已通过规划检查{RESET}")
         if not self.execution_client.wait_for_server(timeout_sec=TIMEOUT_SEC):
             self.get_logger().error("execute_trajectory 动作服务不可用")
@@ -1989,22 +2073,21 @@ class BoxNode(Node):
         if self.move_mobile_after_placement():
             self.return_box(stages, confirm)
 
-    def add_rear_wall(self):
+    def add_table(self):
         if not self.scene_client.wait_for_service(timeout_sec=TIMEOUT_SEC):
             self.get_logger().error("MoveIt 的 apply_planning_scene 服务不可用")
             return
 
-        thickness, width, height = REAR_WALL_SIZE_M
-        wall = CollisionObject(id=REAR_WALL_ID, operation=CollisionObject.ADD)
-        wall.header.frame_id = SCENE_FRAME
-        wall.pose = make_pose(
-            (-REAR_WALL_CLEARANCE_M - thickness / 2, 0.0, height / 2), Rotation.identity()
-        )
-        wall.primitives = [SolidPrimitive(type=SolidPrimitive.BOX, dimensions=[thickness, width, height])]
-        wall.primitive_poses = [Pose(orientation=Quaternion(w=1.0))]
-        if self.apply_scene(wall):
-            print(f"{GREEN}已添加后墙 {REAR_WALL_ID}，近面位于 {SCENE_FRAME} "
-                  f"的 X={-REAR_WALL_CLEARANCE_M:.2f} m{RESET}")
+        depth, width, thickness = TABLE_SIZE_M
+        table = CollisionObject(id=TABLE_ID, operation=CollisionObject.ADD)
+        table.header.frame_id = SCENE_FRAME
+        center = (TABLE_NEAR_X_M + depth / 2, 0.0, TABLE_TOP_Z_M - thickness / 2)
+        table.pose = make_pose(center, Rotation.identity())
+        table.primitives = [SolidPrimitive(type=SolidPrimitive.BOX, dimensions=list(TABLE_SIZE_M))]
+        table.primitive_poses = [Pose(orientation=Quaternion(w=1.0))]
+        if self.apply_scene(table):
+            print(f"{GREEN}已添加桌板 [{SCENE_FRAME}] X={TABLE_NEAR_X_M:.2f}～{TABLE_NEAR_X_M + depth:.2f} m，"
+                  f"Y=±{width / 2:.2f} m，上表面 Z={TABLE_TOP_Z_M:.2f} m，厚度 {thickness:.2f} m{RESET}")
 
     def clear_scene(self):
         if not self.scene_client.wait_for_service(timeout_sec=TIMEOUT_SEC):
@@ -2024,16 +2107,18 @@ class BoxNode(Node):
         scene.robot_state.is_diff = True
         scene.world.collision_objects = list(collisions)
         # 仅在场景更新成功后同步显示，临时移除、恢复和清空时也保持一致。
-        regions = None
+        boxes = self.scene_boxes.copy()
         for obj in collisions:
-            if obj.id == BOX_ID and obj.operation == CollisionObject.ADD:
-                # 分区显示时隐藏重叠的碰撞外壳，未订阅时仍可看到箱体。
-                alpha = 0.0 if self.box_marker_pub.get_subscription_count() else BOX_ALPHA
-                scene.object_colors.append(ObjectColor(
-                    id=BOX_ID, color=ColorRGBA(r=BOX_RGB[0], g=BOX_RGB[1], b=BOX_RGB[2], a=alpha)))
-                regions = box_markers(obj)
-            elif obj.operation == CollisionObject.REMOVE and obj.id in ("", BOX_ID):
-                regions = box_markers(None)
+            if not obj.id and obj.operation == CollisionObject.REMOVE:
+                boxes.clear()
+            elif obj.id == BOX_ID or obj.id.startswith(f"{BOX_ID}_"):
+                if obj.operation == CollisionObject.REMOVE:
+                    boxes.pop(obj.id, None)
+                elif obj.operation == CollisionObject.ADD:
+                    boxes[obj.id] = obj
+                    alpha = 0.0 if self.box_marker_pub.get_subscription_count() else BOX_ALPHA
+                    scene.object_colors.append(ObjectColor(
+                        id=obj.id, color=ColorRGBA(r=BOX_RGB[0], g=BOX_RGB[1], b=BOX_RGB[2], a=alpha)))
         future = self.scene_client.call_async(ApplyPlanningScene.Request(scene=scene))
         rclpy.spin_until_future_complete(self, future, timeout_sec=TIMEOUT_SEC)
         if not future.done():
@@ -2042,11 +2127,14 @@ class BoxNode(Node):
         elif future.exception() is not None or not future.result().success:
             self.get_logger().error("MoveIt 场景更新失败")
         else:
-            if regions is not None:
-                if self.box_regions is None and regions.markers[0].action == Marker.ADD:
-                    self.box_marker_pub.publish(box_markers(None))  # 清掉旧版残留的边框
-                self.box_regions = None if regions.markers[0].action == Marker.DELETEALL else regions
-                self.box_marker_pub.publish(regions)
+            self.scene_boxes = boxes
+            regions = MarkerArray()
+            for box in boxes.values():
+                regions.markers.extend(box_markers(box).markers)
+            self.box_regions = regions if boxes else None
+            update = box_markers(None)
+            update.markers.extend(regions.markers)
+            self.box_marker_pub.publish(update)
             return True
         return False
 
@@ -2097,14 +2185,16 @@ def main():
     confirm_motion = confirm if options.interactive else None
     try:
         while rclpy.ok():
-            print("输入 1 识别并添加箱体障碍物，2 规划抱箱，3 添加后墙，0 清除，q 退出：", end="", flush=True)
+            print("输入 1 腰部和升降归零后识别，2 规划抱箱，3 添加桌板，4 规划抱箱（高位松爪），5 腰部归零、升降至 0.15 m 后识别，0 清除，q 退出：", end="", flush=True)
             command = read_command()
-            if command == "1":
-                node.add_box()
+            if command in RECOGNITION_LIFT_M:
+                node.add_box(RECOGNITION_LIFT_M[command], confirm_motion)
             elif command == "2":
                 node.pick_box(confirm_motion)
             elif command == "3":
-                node.add_rear_wall()
+                node.add_table()
+            elif command == "4":
+                node.pick_box(confirm_motion, release_z_m=HIGH_RELEASE_Z_M)
             elif command == "0":
                 node.clear_scene()
             elif command == "q":
