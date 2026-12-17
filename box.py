@@ -112,7 +112,7 @@ GRASP_FROM_POS_M = {
     "l_box_grasp": (0.015, 0.562, 0.1975),   # 左臂
     "r_box_grasp": (0.015, 0.030, 0.1975),  # 右臂
 }
-PREGRASP_OUTSIDE_M = 0.15  # 从抓取点沿箱体局部 Y 轴偏移，左臂 −Y，右臂 +Y
+PREGRASP_OUTSIDE_M = 0.08  # 从抓取点沿箱体局部 Y 轴偏移，左臂 −Y，右臂 +Y
 # 从箱体中心指向抓取点，方向与上面的二维码到箱体中心相反。
 GRASP_OFFSETS = {
     frame: np.asarray(BOX_SIZE_M) / 2 - distances
@@ -122,7 +122,7 @@ GRASP_OFFSETS = {
 # moveit_base_link 下 aruco_0 的基准 (X, Z)，单位 m。
 TRANSFER_REFERENCE_TAG_XZ_M = (0.548, 1.009)
 REFERENCE_RETRACT_M = 0.49
-REFERENCE_LOWER_M = 0.33
+REFERENCE_LOWER_M = 0.23
 
 # --sim：固定视觉结果，坐标均位于 moveit_base_link。
 SIM_MARKER_XYZ = (TRANSFER_REFERENCE_TAG_XZ_M[0], 0.002, TRANSFER_REFERENCE_TAG_XZ_M[1])
@@ -176,7 +176,7 @@ CART_JUMP_THRESHOLD = 2.0
 CART_REVOLUTE_JUMP_THRESHOLD = 0.2
 CART_PRISMATIC_JUMP_THRESHOLD = 0.02
 JOINT_STATES_TOPIC = "/g01/joint_states"
-LIFT_M = 0.15
+LIFT_M = 0.05
 CLAW_TOPIC = "/driver_control/claw"
 CLAW_OPEN = 45.0
 CLAW_CLOSED = 12.0
@@ -1505,7 +1505,7 @@ class BoxNode(Node):
             f"抱箱后退 {retract:.3f} m、下降 {lower:.3f} m"
         )
         return (
-            ("双臂抬升 15 cm", ((0.0, 0.0, LIFT_M),) * len(ARMS)),
+            (f"双臂抬升 {LIFT_M * 100:g} cm", ((0.0, 0.0, LIFT_M),) * len(ARMS)),
             (f"双臂后退 {retract * 100:.1f} cm", ((-retract, 0.0, 0.0),) * len(ARMS)),
             (f"双臂下降 {lower * 100:.1f} cm", ((0.0, 0.0, -lower),) * len(ARMS)),
             (f"双臂再下降 {POST_RELEASE_LOWER_M * 100:g} cm",
