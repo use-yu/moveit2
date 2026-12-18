@@ -36,12 +36,12 @@ joint_limits:
     has_velocity_limits: true
     max_velocity: 0.1
     has_acceleration_limits: true
-    max_acceleration: 0.1
+    max_acceleration: 0.3
   body_joint2:
     has_velocity_limits: true
     max_velocity: 0.3
     has_acceleration_limits: true
-    max_acceleration: 0.3
+    max_acceleration: 0.9
   l_arm_joint1:
     has_velocity_limits: true
     max_velocity: 1.57

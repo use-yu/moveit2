@@ -17,7 +17,7 @@
 2 规划并执行抱箱，3 添加桌板，4 按高位松爪高度规划并执行抱箱，0 清除障碍物，q 退出。
 --interactive 会在识别位运动、抱箱、底盘移动和返程动作前等待回车确认。
 
-输入 1 或 5 后，在另一终端查看实际标签坐标：
+输入 1 或 5 后，在另一终端查看标签坐标（仿真使用 aruco_1）：
   ros2 run tf2_ros tf2_echo moveit_base_link aruco_0
 
 胸板节点启动命令：
@@ -26,6 +26,20 @@
 标签 0 AprilTag 原始位姿（相机光学坐标系）XYZ (m) [0.040267, -0.116207, 0.437674]，旋转向量 (rad) [0.666588, 0.635021, -1.475643]，板面倾角 47.71°，重投影 RMSE 0.207 px
 可以：
 标签 0 AprilTag 原始位姿（相机光学坐标系）XYZ (m) [0.040122, -0.067038, 0.490076]，旋转向量 (rad) [0.669092, 0.651232, -1.472273]，板面倾角 48.40°，重投影 RMSE 0.123 px
+
+抓取构型：
+l_arm_joint1: 32°
+l_arm_joint2: -51°
+l_arm_joint3: -52°
+l_arm_joint4: -78°
+l_arm_joint5: -57°
+l_arm_joint6: -136°
+r_arm_joint1: -33°
+r_arm_joint2: 47°
+r_arm_joint3: 46°
+r_arm_joint4: 86°
+r_arm_joint5: 57°
+r_arm_joint6: -45°
 
 """
 import argparse
@@ -135,9 +149,10 @@ RETREAT_X_M = 0.266
 # 各列分别是 TCP 的 +X、+Y、+Z 在 moveit_base_link 下的方向。
 LEVEL_ROTATION = Rotation.from_matrix([[0, 0, 1], [0, -1, 0], [1, 0, 0]])
 
-# --sim：固定视觉结果，坐标均位于 moveit_base_link。
-SIM_MARKER_XYZ = (0.548, 0.002, 1.009)
-SIM_BOX_XYZW = (-0.5173, 0.4981, 0.4773, -0.5064)
+# --sim：固定视觉结果，标签在 camera_color_optical_frame 下的原始位姿。
+SIM_MARKER_ID = 1
+SIM_MARKER_XYZ_M = (0.06834, 0.030735, 0.703691)
+SIM_MARKER_ROTVEC_RAD = (0.656389, 0.670438, -1.472261)
 
 # 规划组、抱箱 TCP、目标抓取坐标系、预抓取偏移方向。
 ARMS = (
@@ -734,13 +749,17 @@ class BoxNode(Node):
         super().__init__("aruco_box_obstacle")
         self.sim = sim
         requested = self.declare_parameter("marker_id", -1).value
+        if self.sim:
+            if requested not in (-1, SIM_MARKER_ID):
+                self.get_logger().warning(f"--sim 固定使用标签 {SIM_MARKER_ID}，忽略 marker_id={requested}")
+            requested = SIM_MARKER_ID
         self.marker_ids = DEFAULT_MARKER_IDS if requested == -1 else (requested,)
         for marker_id in self.marker_ids:
             if marker_id not in MARKER_CALIBRATIONS:
                 raise ValueError(f"标签 {marker_id} 未配置箱体标定参数")
         self.select_marker(self.marker_ids[0])
         if self.sim:
-            self.get_logger().info(f"--sim：使用标签 {self.marker_id} 的固定视觉数据，跳过识别定位；运动仍由 MoveIt 执行")
+            self.get_logger().info(f"--sim：使用标签 {self.marker_id} 在 {CAMERA_FRAME} 下的固定位姿；运动仍由 MoveIt 执行")
         self.tf_broadcaster = TransformBroadcaster(self)
         self.box_marker_pub = self.create_publisher(
             MarkerArray, BOX_MARKER_TOPIC, QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
@@ -831,15 +850,6 @@ class BoxNode(Node):
             poses[frame] = self.marker_and_box(np.linalg.solve(pose_matrix(current[frame]), scene_from_marker))
         return poses, grasp_boxes, other_boxes
 
-    def simulated_box_poses(self):
-        box_rotation = Rotation.from_quat(SIM_BOX_XYZW)
-        # 未提供标签朝向，沿用箱体相对标签的标定关系反推。
-        marker_rotation = box_rotation * self.box_rotation_in_tag.inv()
-        return {SCENE_FRAME: (
-            make_pose(SIM_MARKER_XYZ, marker_rotation),
-            make_pose(SIM_MARKER_XYZ + marker_rotation.apply(self.box_center_in_tag), box_rotation),
-        )}
-
     def move_to_recognition(self, lift_m, confirm):
         target = {"body_joint1": lift_m, "body_joint2": 0.0}
         label = f"移动到识别位（腰部 0°，升降 {lift_m:g} m）"
@@ -886,20 +896,18 @@ class BoxNode(Node):
             return
 
         if self.sim:
-            other_boxes = {}
-            poses = self.simulated_box_poses()
-            grasp_boxes = {frame: poses[SCENE_FRAME][1] for frame in GRASP_BASE_FRAMES}
+            detections = {SIM_MARKER_ID: make_pose(SIM_MARKER_XYZ_M, Rotation.from_rotvec(SIM_MARKER_ROTVEC_RAD))}
         else:
             detections = read_marker_poses(self, self.marker_ids, MARKER_TOPIC)
-            if not detections:
-                return
-            joints = self.read_joints()
-            if joints is None:
-                return
-            result = self.box_poses(detections, joints)
-            if result is None:
-                return
-            poses, grasp_boxes, other_boxes = result
+        if not detections:
+            return
+        joints = self.read_joints()
+        if joints is None:
+            return
+        result = self.box_poses(detections, joints)
+        if result is None:
+            return
+        poses, grasp_boxes, other_boxes = result
         for frame, (marker_pose, pose) in poses.items():
             tag = marker_pose.position
             p = pose.position
@@ -2141,7 +2149,7 @@ class BoxNode(Node):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--sim", action="store_true", help="使用固定仿真视觉数据，跳过识别定位；需启动 MoveIt 仿真环境")
+    parser.add_argument("--sim", action="store_true", help="使用标签 1 的固定相机位姿代替视觉订阅，仍需启动 MoveIt 仿真环境")
     parser.add_argument("--interactive", action="store_true", help="抱箱、底盘移动和返程动作开始前等待回车确认")
     options = parser.parse_args(remove_ros_args(sys.argv)[1:])
     rclpy.init()

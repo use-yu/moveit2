@@ -15,6 +15,20 @@ class RecognitionTests(unittest.TestCase):
         self.node.move_to_recognition.side_effect = lambda *args: b.BoxNode.move_to_recognition(self.node, *args)
         self.start = {"body_joint1": .08, "body_joint2": .2}
 
+    def test_sim_uses_tag_one_in_camera_frame(self):
+        node = self.node
+        node.sim = True
+        node.read_joints.return_value = {"body_joint1": 0., "body_joint2": 0., b.HEAD_JOINT: .1}
+        node.box_poses.return_value = None
+        with patch.object(b, "read_marker_poses") as detect:
+            b.BoxNode.add_box(node)
+            detect.assert_not_called()
+        detections, joints = node.box_poses.call_args.args
+        self.assertEqual(joints, node.read_joints.return_value)
+        self.assertEqual(list(detections), [1])
+        np.testing.assert_allclose(b.position_xyz(detections[1]), [.06834, .030735, .603691])
+        np.testing.assert_allclose(b.pose_rotation(detections[1]).as_rotvec(), [.656389, .670438, -1.472261])
+
     def test_recognition_after_body_arrival(self):
         for command, lift in (("1", 0.), ("5", .15)):
             with self.subTest(command=command), patch.object(b, "read_marker_poses", return_value={}) as detect:
