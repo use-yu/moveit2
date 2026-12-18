@@ -248,7 +248,7 @@ Visualization Manager:
         Interactive Marker Size: 0.30000001192092896
         Joint Violation Color: 255; 0; 255
         Planning Group: dual_arm
-        Query Goal State: true
+        Query Goal State: false
         Query Start State: false
         Show Workspace: false
         Start State Alpha: 1
@@ -634,8 +634,6 @@ Visualization Manager:
           Value: false
         YB:
           Value: false
-        aruco_0:
-          Value: true
         aruco_1:
           Value: true
         base_footprint:
@@ -725,8 +723,6 @@ Visualization Manager:
                                       {}
                                   r_tool:
                                     {}
-                aruco_0:
-                  {}
                 aruco_1:
                   {}
                 l_box_grasp:
@@ -778,25 +774,25 @@ Visualization Manager:
   Views:
     Current:
       Class: rviz_default_plugins/Orbit
-      Distance: 4.15664005279541
+      Distance: 4.34259033203125
       Enable Stereo Rendering:
         Stereo Eye Separation: 0.05999999865889549
         Stereo Focal Distance: 1
         Swap Stereo Eyes: false
         Value: false
       Focal Point:
-        X: 1.0532097816467285
-        Y: -0.3349471092224121
-        Z: 0.7275169491767883
+        X: 0.46450355648994446
+        Y: -0.4075703024864197
+        Z: 0.9551064372062683
       Focal Shape Fixed Size: false
       Focal Shape Size: 0.05000000074505806
       Invert Z Axis: false
       Name: Current View
       Near Clip Distance: 0.009999999776482582
-      Pitch: 0.294795960187912
+      Pitch: 0.07979600131511688
       Target Frame: world
       Value: Orbit (rviz_default_plugins)
-      Yaw: 5.972306251525879
+      Yaw: 4.717308044433594
     Saved: ~
 Window Geometry:
   Displays:
@@ -814,5 +810,5 @@ Window Geometry:
   Views:
     collapsed: false
   Width: 1387
-  X: 380
-  Y: 228
+  X: 161
+  Y: 93

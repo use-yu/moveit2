@@ -151,7 +151,7 @@ LEVEL_ROTATION = Rotation.from_matrix([[0, 0, 1], [0, -1, 0], [1, 0, 0]])
 
 # --sim：固定视觉结果，标签在 camera_color_optical_frame 下的原始位姿。
 SIM_MARKER_ID = 1
-SIM_MARKER_XYZ_M = (0.06834, 0.030735, 0.7)
+SIM_MARKER_XYZ_M = (0.06834, 0.030735, 0.72)
 SIM_MARKER_ROTVEC_RAD = (0.656389, 0.670438, -1.472261)
 
 # 规划组、抱箱 TCP、目标抓取坐标系、预抓取偏移方向。
