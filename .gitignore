@@ -24,3 +24,7 @@ __pycache__/
 /arm_dataset/*.sqlite3-wal
 /arm_dataset/*.sqlite3-journal
 /arm_dataset/export/*.tmp.npz
+
+# Pre-migration backup and atomic JSON write
+/.arm_dataset_backup/
+/arm_dataset/dataset.tmp.json

@@ -1,17 +1,13 @@
 #!/usr/bin/env python3
 """G01 单箱离线数据采集。加载 ROS 2 和工作空间环境后运行 python3 collect_arm.py。
 请先启动 MoveIt 仿真，在同一 ROS 域运行。采集只规划，沿用仿真场景中的其他障碍物。Ctrl+C 后原命令续采。
---preview 预览位置网格，--status 查看进度，--export 从已完成的位置导出训练集。
---rounds 1 只跑第一轮，--limit 1 只完成一个新位置。默认四轮，可增大轮数续采。
-
-classification.npz 的 xyz、y、status、pose_id 对应每个已完成位置。
-diffusion.npz 的 xyz、q、pose_id 对应每个不同的成功预备构型，按 pose_id 划分训练集。
-q 按 joint_names 排列，升降单位米，旋转关节单位弧度。duration_s 是七段预计运动时长。
-NO_SOLUTION 仅表示本次搜索预算内未找到解。INVALID_GEOMETRY 单列，便于训练时过滤。
+--preview 预览网格，--status 查看进度，--rounds 1 只跑第一轮，--limit 1 只完成一个新位置。
+dataset.json 的 samples 只含已完成的位置。xyz 单位米，solutions 每行依次为升降(m)、
+腰部(rad)、左臂和右臂各六轴(rad)。空列表表示本次未找到可行构型或箱底低于地面。
+resume 仅用于续采，训练时忽略。
 """
 import argparse
-from collections import Counter
-from contextlib import closing, contextmanager
+from contextlib import contextmanager
 import fcntl
 import hashlib
 import itertools
@@ -19,7 +15,6 @@ import json
 import logging
 import os
 from pathlib import Path
-import sqlite3
 from time import monotonic
 
 import numpy as np
@@ -39,7 +34,6 @@ COLLECTION_BOX_ID = "collect_arm_sample_box"
 MAX_SOLUTIONS = 5
 JOINTS = b.SHARED_PATH_JOINTS
 STAGES = ("预备", "接近", "抬升", "后退", "下降", "再下降", "张开")
-FINAL = ("SUCCESS", "NO_SOLUTION", "INVALID_GEOMETRY")
 LOG = logging.getLogger("collect_arm")
 # 只有正常返回的几何、规划失败计为负样本。通信、超时、配置错误保留断点。
 PLAN_RESULTS = {
@@ -92,67 +86,70 @@ def configuration():
                 sha256={p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in files})
 
 
-def initialize(db, config):
-    db.executescript("""
-        PRAGMA foreign_keys=ON;
-        PRAGMA journal_mode=WAL;
-        CREATE TABLE IF NOT EXISTS metadata(key TEXT PRIMARY KEY, value TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS poses(
-            id INTEGER PRIMARY KEY, grid_key TEXT UNIQUE, round_id INTEGER,
-            x REAL, y REAL, z REAL, xyzw TEXT, status TEXT DEFAULT 'PENDING',
-            generated INTEGER DEFAULT 0, ik_stats TEXT, elapsed_s REAL DEFAULT 0,
-            reason TEXT, success_count INTEGER DEFAULT 0);
-        CREATE TABLE IF NOT EXISTS candidates(
-            pose_id INTEGER REFERENCES poses(id), seq INTEGER, group_name TEXT, label TEXT,
-            seed_q TEXT, status TEXT DEFAULT 'PENDING', q TEXT, failed_stage TEXT,
-            planning_s REAL, duration_s TEXT, stage_planning_s TEXT, duplicate_of INTEGER,
-            PRIMARY KEY(pose_id,seq));
-    """)
-    raw = json.dumps(config, sort_keys=True, allow_nan=False)
-    with db:
-        db.execute("INSERT OR IGNORE INTO metadata VALUES ('config',?)", (raw,))
-        if db.execute("SELECT value FROM metadata WHERE key='config'").fetchone()[0] != raw:
-            raise ValueError("采集配置或规划文件发生变化，请用 --output 指定新目录，避免混入旧数据")
+def signature(config, origin):
+    # 保留配置校验，避免换标定文件或初始关节后误续采。
+    raw = json.dumps([config, np.round(origin["center"], 7).tolist(),
+                      np.round(origin["xyzw"], 7).tolist()], sort_keys=True, allow_nan=False)
+    return hashlib.sha256(raw.encode()).hexdigest()
 
 
-def summary(db):
-    states = dict(db.execute("SELECT status,count(*) FROM poses GROUP BY status"))
-    done = sum(states.get(s, 0) for s in FINAL)
-    successes, elapsed = db.execute("SELECT coalesce(sum(success_count),0),coalesce(sum(elapsed_s),0) FROM poses").fetchone()
-    stats = dict(poses=states, completed=done, unique_solutions=successes, elapsed_s=elapsed,
-                 candidates=dict(db.execute("SELECT status,count(*) FROM candidates GROUP BY status")))
-    LOG.info("累计完成 %d 个位置，成功构型 %d，位姿 %s，候选 %s，累计规划采集 %.1f s",
-             done, successes, states, stats["candidates"], elapsed)
-    for row in db.execute("""SELECT grid_key,status,reason,(SELECT min(seq) FROM candidates
-                             WHERE pose_id=poses.id AND status='PENDING') AS remaining
-                             FROM poses WHERE status IN ('ERROR','RUNNING')"""):
-        LOG.info("断点 %s，%s，下个候选 %s，%s", row["grid_key"], row["status"],
-                 row["remaining"] or "尚未生成或等待汇总", row["reason"] or "")
-    return stats
+def summary(data):
+    samples = data["samples"]
+    LOG.info("已完成 %d 个位置，有解 %d 个，成功构型 %d 组", len(samples),
+             sum(bool(s["solutions"]) for s in samples), sum(len(s["solutions"]) for s in samples))
+    if data["resume"]:
+        job = data["resume"]
+        LOG.info("未完成位置 %s，剩余 %d 个候选，已找到 %d 组", job["xyz"],
+                 len(job["pending"]), len(job["solutions"]))
 
 
-def export(db, folder):
-    folder.mkdir(exist_ok=True)
-    with db:
-        db.execute("BEGIN")
-        rows = db.execute("SELECT * FROM poses WHERE status IN (?,?,?) ORDER BY id", FINAL).fetchall()
-        valid = db.execute("""SELECT c.*,p.x,p.y,p.z FROM candidates c JOIN poses p ON p.id=c.pose_id
-            WHERE p.status='SUCCESS' AND c.status='SUCCESS' AND c.duplicate_of IS NULL
-            ORDER BY c.pose_id,c.seq""").fetchall()
-        meta = {k: json.loads(v) for k, v in db.execute("SELECT key,value FROM metadata")}
-    def xyz(data):
-        return np.array([[row[k] for k in "xyz"] for row in data], dtype=float).reshape(-1, 3)
-    def save(name, **data):
-        target = folder / name
-        tmp = target.with_suffix(".tmp.npz")
-        np.savez_compressed(tmp, metadata=json.dumps(meta), **data)
-        tmp.replace(target)
-    save("classification.npz", xyz=xyz(rows), y=np.array([r["status"] == "SUCCESS" for r in rows], dtype=np.uint8),
-         status=np.array([r["status"] for r in rows], dtype=str), pose_id=np.array([r["id"] for r in rows], dtype=int))
-    save("diffusion.npz", xyz=xyz(valid), q=np.array([json.loads(r["q"]) for r in valid]).reshape(-1, 14),
-         pose_id=np.array([r["pose_id"] for r in valid], dtype=int), joint_names=JOINTS, stages=STAGES,
-         duration_s=np.array([json.loads(r["duration_s"]) for r in valid]).reshape(-1, 7))
-    LOG.info("导出至 %s，分类样本 %d，扩散样本 %d", folder, len(rows), len(valid))
+def encode(obj):
+    return json.dumps(obj, ensure_ascii=False, allow_nan=False)
+
+
+class Dataset:
+    """整份文件原子替换。已完成位置只编码一次，每次更新仅重新编码当前断点。"""
+    def __init__(self, path, config, origin, node=None):
+        self.path = path
+        self.signature = signature(config, origin)
+        self.samples = []
+        self.resume = None
+        if path.exists():
+            data = json.loads(path.read_text())
+            if data["signature"] != self.signature:
+                if node is None or not previous_strategy(data, config, origin):
+                    raise ValueError("采集配置或采样中心变化，请用 --output 指定新目录")
+                recheck_previous(path, data, node, origin)
+                self.signature = signature(config, origin)
+            self.samples = data["samples"]
+            self.resume = data["resume"]
+        self.lines = [self.format_sample(sample) for sample in self.samples]
+        if path.exists() and data["signature"] != self.signature:
+            self.save()
+
+    @staticmethod
+    def format_sample(sample):
+        rows = ",\n      ".join(map(encode, sample["solutions"]))
+        values = "[\n      " + rows + "\n    ]" if rows else "[]"
+        return '    {"xyz": ' + encode(sample["xyz"]) + ', "solutions": ' + values + '}'
+
+    def finish(self, xyz, solutions):
+        sample = dict(xyz=xyz, solutions=solutions)
+        self.lines.append(self.format_sample(sample))
+        self.samples.append(sample)
+        self.resume = None
+        self.save()
+
+    def save(self):
+        tmp = self.path.with_suffix(".tmp.json")
+        with tmp.open("w", encoding="utf-8") as f:
+            f.write('{\n  "samples": [\n')
+            f.write(",\n".join(self.lines))
+            f.write('\n  ],\n  "resume": ' + encode(self.resume))
+            f.write(',\n  "signature": ' + encode(self.signature) + '\n}\n')
+            f.flush()
+            os.fsync(f.fileno())
+        tmp.replace(self.path)
 
 
 class Collector(b.BoxNode):
@@ -255,13 +252,10 @@ class Collector(b.BoxNode):
         kwargs["max_solutions"] = MAX_SOLUTIONS
         self.calls = 0
         solutions = super()._solve_ik_candidates_from_seed(group, *args, **kwargs)
-        stats = dict(group=group, attempts=self.calls, kept=len(solutions))
-        self.stats.append(stats)
         LOG.info("IK %s 尝试 %d 次，保留 %d 个解", group, self.calls, len(solutions))
         return solutions
 
     def generate(self):
-        self.stats = []
         self.next_report = float("inf")
         # 耗尽生成器，即使纯臂已可行也继续求躯干联动候选。
         return list(self.pregrasp_candidates(self.initial, self.pregrasp))
@@ -327,118 +321,117 @@ class Collector(b.BoxNode):
         return [float(endpoint[n]) for n in JOINTS], durations, None
 
 
-def collect_position(db, node, row, origin, delta):
-    pid = row["id"]
-    started = monotonic()
-    with db:
-        db.execute("UPDATE poses SET status='RUNNING',reason=NULL WHERE id=?", (pid,))
-    try:
-        half_z = np.abs(b.Rotation.from_quat(origin["xyzw"]).as_matrix()[2]) @ np.array(b.BOX_SIZE_M) / 2
-        if row["z"] < half_z - 1e-9:
-            with db:
-                db.execute("UPDATE poses SET status='INVALID_GEOMETRY',reason='BELOW_GROUND' WHERE id=?", (pid,))
-            LOG.info("箱底低于地面，单独标记 INVALID_GEOMETRY")
-            return
-        node.set_position(origin, delta)
-        LOG.info("左右预备点 XYZ(m) %s", {f: b.position_xyz(p).round(5).tolist()
-                                        for f,p in node.pregrasp.items()})
-        if not row["generated"]:
-            candidates = node.generate()
+def collect_position(dataset, node, xyz, origin, delta):
+    half_z = np.abs(b.Rotation.from_quat(origin["xyzw"]).as_matrix()[2]) @ np.array(b.BOX_SIZE_M) / 2
+    if xyz[2] < half_z - 1e-9:
+        LOG.info("箱底低于地面，记录空解")
+        dataset.finish(xyz, [])
+        return
+    node.set_position(origin, delta)
+    if dataset.resume is None:
+        pending = []
+        for group, _, target, label in node.generate():
+            state = {**node.initial, **target}
+            pending.append(dict(group=group, label=label, seed=[float(state[n]) for n in JOINTS]))
+        node.check_services()
+        dataset.resume = dict(xyz=xyz, solutions=[], total=len(pending), pending=pending)
+        dataset.save()
+    job = dataset.resume
+    pending, solutions = job["pending"], job["solutions"]
+    while pending:
+        item = pending[0]
+        seed = item["seed"]
+        LOG.info("[%d/%d] %s，升降 %.4f m，腰部 %.2f°，左右臂 ° %s",
+                 job["total"] - len(pending) + 1, job["total"], item["label"],
+                 seed[0], np.degrees(seed[1]), np.degrees(seed[2:]).round(2))
+        started = monotonic()
+        q, durations, failed = node.verify(item["group"], seed)
+        node.check_services()
+        if failed:
+            LOG.info("未通过，最深失败阶段 %s", failed)
+        elif any(np.all(np.abs(np.asarray(old) - q) <= [0.001] + [0.01]*13) for old in solutions):
+            LOG.info("七段通过，构型重复")
+        else:
+            solutions.append(q)
+            LOG.info("七段通过，预计运动 %.3f s，各段 %s", sum(durations), np.round(durations, 3))
+        LOG.info("规划耗时 %.3f s，已找到 %d 个不同构型，分段 %s", monotonic() - started,
+                 len(solutions), dict(zip(STAGES, node.times.round(3).tolist())))
+        pending.pop(0)
+        if pending:
+            dataset.save()
+    dataset.finish(xyz, solutions)
+    LOG.info("位置完成，保存 %d 组构型", len(solutions))
+
+
+def previous_strategy(data, config, origin):
+    # 只接受移除右臂主导之前的版本。标定、采样中心、其他规划参数仍须完全一致。
+    if config["sha256"]["box.py"] != "c9d1a7126475bc553b34669d14b90200b518c70969d25f2f7ad03bcddd6c7a12":
+        return False
+    hashes = dict(config["sha256"])
+    hashes["box.py"] = "277a3fc19e31f9b2e1e71ec1857fbc44abfe031214c3ce56c146db6248cc8c6d"
+    return data["signature"] == signature(dict(config, sha256=hashes), origin)
+
+
+def recheck_previous(path, data, node, origin):
+    # 全部复验完成前不改原文件。旧数据只保存了预备位终点，无法判断用了哪条路径。
+    backup = path.with_name(".before_left_lead.json")
+    if not backup.exists():
+        os.link(path, backup)
+    elif backup.read_bytes() != path.read_bytes():
+        raise ValueError(f"已有不同的迁移备份 {backup}，保留原文件")
+    rows = list(data["samples"])
+    if data["resume"]:
+        rows.append(data["resume"])
+    total = sum(len(row["solutions"]) for row in rows)
+    LOG.info("已移除右臂主导，复验旧构型 %d 组，原文件备份 %s", total, backup)
+    checked = kept = 0
+    for row in rows:
+        if not row["solutions"]:
+            continue
+        node.set_position(origin, np.asarray(row["xyz"]) - origin["center"])
+        valid = []
+        for seed in row["solutions"]:
+            checked += 1
+            LOG.info("复验旧构型 %d/%d，位置 %s", checked, total, row["xyz"])
+            fixed = all(abs(seed[i] - node.initial[name]) < 1e-8 for i, name in enumerate(JOINTS[:2]))
+            q, _, failed = node.verify("dual_arm" if fixed else "dual_arm_body", seed)
             node.check_services()
-            with db:
-                for seq, (group, _, target, label) in enumerate(candidates, 1):
-                    state = {**node.initial, **target}
-                    seed = [float(state[n]) for n in JOINTS]
-                    db.execute("INSERT INTO candidates(pose_id,seq,group_name,label,seed_q) VALUES(?,?,?,?,?)",
-                               (pid, seq, group, label, json.dumps(seed, allow_nan=False)))
-                db.execute("UPDATE poses SET generated=1,ik_stats=? WHERE id=?", (json.dumps(node.stats), pid))
-        items = db.execute("SELECT * FROM candidates WHERE pose_id=? ORDER BY seq", (pid,)).fetchall()
-        saved = {c["seq"]: np.array(json.loads(c["q"])) for c in items
-                 if c["status"] == "SUCCESS" and c["duplicate_of"] is None}
-        failures = Counter(c["failed_stage"] for c in items if c["status"] == "FAILED")
-        LOG.info("候选共 %d 组，待验证 %d 组", len(items), sum(c["status"] == "PENDING" for c in items))
-        for item in items:
-            if item["status"] != "PENDING":
-                continue
-            seq = item["seq"]
-            seed = json.loads(item["seed_q"])
-            LOG.info("[%d/%d] %s，升降 %.4f m，腰部 %.2f°，左右臂 ° %s",
-                     seq, len(items), item["label"], seed[0], np.degrees(seed[1]), np.degrees(seed[2:]).round(2))
-            t = monotonic()
-            q, durations, failed = node.verify(item["group_name"], seed)
-            elapsed = monotonic() - t
-            node.check_services()
-            duplicate = None
             if failed:
-                failures[failed] += 1
-                LOG.info("未通过，最深失败阶段 %s，耗时 %.3f s", failed, elapsed)
-            else:
-                duplicate = next((i for i, old in saved.items()
-                                  if np.all(np.abs(old - q) <= [0.001] + [0.01]*13)), None)
-                if duplicate is None:
-                    saved[seq] = np.asarray(q)
-                LOG.info("七段通过，%s，预计运动 %.3f s，各段 %s", f"重复于 {duplicate}" if duplicate else "新增",
-                         sum(durations), np.round(durations, 3))
-            LOG.info("规划耗时 %.3f s，已找到 %d 个不同构型，分段 %s", elapsed, len(saved),
-                     dict(zip(STAGES, node.times.round(3).tolist())))
-            with db:
-                db.execute("""UPDATE candidates SET status=?, q=?, failed_stage=?, planning_s=?,
-                           duration_s=?, stage_planning_s=?, duplicate_of=? WHERE pose_id=? AND seq=?""",
-                           ("FAILED" if failed else "SUCCESS", json.dumps(q, allow_nan=False) if q else None,
-                            failed, elapsed, json.dumps(durations) if durations else None,
-                            json.dumps(node.times.tolist()), duplicate, pid, seq))
-                db.execute("UPDATE poses SET success_count=? WHERE id=?", (len(saved), pid))
-        status = "SUCCESS" if saved else "NO_SOLUTION"
-        reason = None if saved else (json.dumps(failures, ensure_ascii=False) if items else "NO_IK_PAIR")
-        with db:
-            db.execute("UPDATE poses SET status=?,reason=? WHERE id=?", (status, reason, pid))
-        LOG.info("位置 %s，%s，去重成功 %d，失败统计 %s", row["grid_key"], status, len(saved), dict(failures))
-    except Exception as error:
-        with db:
-            db.execute("UPDATE poses SET status='ERROR',reason=? WHERE id=?", (str(error), pid))
-        raise
-    finally:
-        with db:
-            db.execute("UPDATE poses SET elapsed_s=elapsed_s+? WHERE id=?", (monotonic()-started, pid))
+                LOG.info("新策略未通过，失败阶段 %s", failed)
+            elif not any(np.all(np.abs(np.asarray(old) - q) <= [0.001] + [0.01]*13) for old in valid):
+                valid.append(q)
+                kept += 1
+        row["solutions"] = valid
+    LOG.info("复验完成，保留 %d/%d 组，继续原进度", kept, total)
 
 
-def collect(db, node, config, args):
+def collect(path, node, config, args):
     origin = node.origin(config["initial"])
-    raw = json.dumps(origin)
-    with db:
-        db.execute("INSERT OR IGNORE INTO metadata VALUES ('origin',?)", (raw,))
-    previous = json.loads(db.execute("SELECT value FROM metadata WHERE key='origin'").fetchone()[0])
-    if not np.allclose(previous["center"], origin["center"], atol=1e-7, rtol=0):
-        raise RuntimeError("采样中心已变化，请换用新的输出目录")
-    origin = previous
+    dataset = Dataset(path, config, origin, node)
     center = np.array(origin["center"])
-    LOG.info("基坐标系 %s，中心 %s，固定四元数 %s，范围 %s 至 %s，松爪 %.3f m",
-             b.SCENE_FRAME, center, origin["xyzw"], center-RANGES, center+RANGES, RELEASE_Z_M)
-    LOG.info("分段顺序 %s，初始关节 %s", STAGES, config["initial"])
-    (args.output / "config.json").write_text(json.dumps(dict(config, origin=origin), indent=2, ensure_ascii=False))
-    done = 0
+    LOG.info("基坐标系 %s，中心 %s，范围 %s 至 %s，松爪 %.3f m",
+             b.SCENE_FRAME, center, center-RANGES, center+RANGES, RELEASE_Z_M)
     total = sum(round_count(i) for i in range(1, args.rounds+1))
-    summary(db)
+    initial_count = len(dataset.samples)
+    previous = initial_count
+    started = monotonic()
     for r in range(1, args.rounds+1):
         for idx, (key, delta) in enumerate(offsets(r), 1):
-            row = db.execute("SELECT * FROM poses WHERE grid_key=?", (key,)).fetchone()
-            if row and row["status"] in FINAL:
+            xyz = (center + delta).tolist()
+            if previous:
+                sample = dataset.samples[initial_count - previous]
+                if not np.allclose(sample["xyz"], xyz, atol=1e-7, rtol=0):
+                    raise ValueError("已保存位置与采样顺序不符，请检查 dataset.json")
+                previous -= 1
                 continue
-            xyz = center + delta
-            if not row:
-                with db:
-                    db.execute("INSERT INTO poses(grid_key,round_id,x,y,z,xyzw) VALUES (?,?,?,?,?,?)",
-                               (key, r, *xyz.tolist(), json.dumps(origin["xyzw"])))
-                row = db.execute("SELECT * FROM poses WHERE grid_key=?", (key,)).fetchone()
-            LOG.info("第 %d 轮 %d/%d，网格 %s，XYZ(m) %s，状态 %s", r, idx, round_count(r), key, xyz, row["status"])
-            collect_position(db, node, row, origin, delta)
-            done += 1
-            stats = summary(db)
-            remaining = max(0, total - stats["completed"])
-            LOG.info("总进度 %d/%d，预计剩余 %.2f h", stats["completed"], total,
-                     stats["elapsed_s"] * remaining / max(1, stats["completed"]) / 3600)
-            (args.output / "statistics.json").write_text(json.dumps(stats, indent=2))
-            if args.limit and done >= args.limit:
+            if dataset.resume and not np.allclose(dataset.resume["xyz"], xyz, atol=1e-7, rtol=0):
+                raise ValueError("断点位置与采样顺序不符")
+            LOG.info("第 %d 轮 %d/%d，网格 %s，XYZ(m) %s", r, idx, round_count(r), key, xyz)
+            collect_position(dataset, node, xyz, origin, delta)
+            done = len(dataset.samples)
+            LOG.info("总进度 %d/%d，预计剩余 %.2f h", done, total,
+                     (monotonic()-started) * (total-done) / (done-initial_count) / 3600)
+            if args.limit and done-initial_count >= args.limit:
                 return
 
 
@@ -480,12 +473,11 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--preview", action="store_true")
     mode.add_argument("--status", action="store_true")
-    mode.add_argument("--export", action="store_true")
     args = parser.parse_args()
     if not 1 <= args.rounds <= 12 or (args.limit is not None and args.limit < 1):
         parser.error("轮次应为 1～12，位置数上限须为正数")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
-    if not (args.status or args.export):
+    if not args.status:
         for r in range(1, args.rounds+1):
             half, radius = grid(r)
             LOG.info("第 %d 轮，间隔(m) %s，实际半范围(m) %s，新增 %d 点",
@@ -493,33 +485,24 @@ def main():
     if args.preview:
         return
     folder = args.output.resolve()
-    db_path = folder / "dataset.sqlite3"
-    if args.status or args.export:
-        if not db_path.exists():
-            parser.error(f"未找到 {db_path}")
-        with closing(sqlite3.connect(db_path.as_uri()+"?mode=ro", uri=True)) as db:
-            db.row_factory = sqlite3.Row
-            summary(db)
-            if args.export:
-                export(db, folder / "export")
+    path = folder / "dataset.json"
+    if args.status:
+        if not path.exists():
+            parser.error(f"未找到 {path}")
+        summary(json.loads(path.read_text()))
         return
     folder.mkdir(parents=True, exist_ok=True)
-    handler = logging.FileHandler(folder / "collection.log", encoding="utf-8")
-    handler.setFormatter(logging.Formatter("%(asctime)s %(message)s"))
-    LOG.addHandler(handler)
-    with (folder / ".lock").open("a") as lock, closing(sqlite3.connect(db_path)) as db:
+    # 对目录加锁，原子替换 JSON 时锁仍然有效，无需另建锁文件。
+    lock = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+    try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        db.row_factory = sqlite3.Row
-        config = configuration()
-        initialize(db, config)
-        LOG.info("数据库 %s，自动续采，Ctrl+C 可中断", db_path)
-        try:
-            with connect_moveit() as node:
-                collect(db, node, config, args)
-        except KeyboardInterrupt:
-            LOG.info("采集中断，下次从未完成候选继续")
-            summary(db)
-        export(db, folder / "export")
+        LOG.info("数据文件 %s，自动续采，Ctrl+C 可中断", path)
+        with connect_moveit() as node:
+            collect(path, node, configuration(), args)
+    except KeyboardInterrupt:
+        LOG.info("采集中断，下次从未完成候选继续")
+    finally:
+        os.close(lock)
 
 
 if __name__ == "__main__":
