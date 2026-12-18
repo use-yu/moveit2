@@ -3,3 +3,24 @@
 
 # ROS 2 launch logs (e.g. ROS_LOG_DIR under workspace)
 .ros_log/
+
+# Runtime logs and colcon log links
+*.log
+*.log.[0-9]*
+/log/*
+!/log/COLCON_IGNORE
+/arm_dataset/ros/
+
+# Python caches and debugger output
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+/core.[0-9]*
+
+# Collector lock, SQLite sidecars and unfinished exports
+/arm_dataset/.lock
+/arm_dataset/*.sqlite3-shm
+/arm_dataset/*.sqlite3-wal
+/arm_dataset/*.sqlite3-journal
+/arm_dataset/export/*.tmp.npz

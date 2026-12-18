@@ -1,7 +1,0 @@
-1797589677.6287141 [INFO] [launch]: All log files can be found below /home/ws_moveit/src/arm_dataset/ros/2026-12-18-10-27-57-626583-ubuntu-182195
-1797589677.6291149 [INFO] [launch]: Default logging verbosity is set to INFO
-1797589678.1385949 [INFO] [move_group-1]: process started with pid [182203]
-1797589693.0814314 [WARNING] [launch]: user interrupted with ctrl-c (SIGINT)
-1797589698.0882852 [ERROR] [move_group-1]: process[move_group-1] failed to terminate '5' seconds after receiving 'SIGINT', escalating to 'SIGTERM'
-1797589698.0892577 [INFO] [move_group-1]: sending signal 'SIGTERM' to process[move_group-1]
-1797589698.2480395 [INFO] [move_group-1]: process has finished cleanly [pid 182203]
