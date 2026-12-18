@@ -1,0 +1,3 @@
+[INFO] [1797589827.657476479] [offline_box_collector]: l_base_link 使用头部标定角 0.784998 rad，实测角 0.785000 rad。
+[INFO] [1797589827.661281135] [offline_box_collector]: r_base_link 使用头部标定角 0.784998 rad，实测角 0.785000 rad。
+[INFO] [1797589827.662314254] [offline_box_collector]: [moveit_base_link] 标签 1 Z=0.9240 m，选择标签 1

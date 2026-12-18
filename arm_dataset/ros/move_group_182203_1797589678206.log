@@ -1,0 +1,98 @@
+[INFO] [1797589678.244081607] [moveit_rdf_loader.rdf_loader]: Loaded robot model in 0.0118268 seconds
+[INFO] [1797589678.244201140] [moveit_robot_model.robot_model]: Loading robot model 'G01'...
+[WARN] [1797589678.244267675] [moveit_robot_model.robot_model]: Link base_footprint has visual geometry but no collision geometry. Collision geometry will be left empty. Fix your URDF file by explicitly specifying collision geometry.
+[WARN] [1797589678.244297150] [moveit_robot_model.robot_model]: Link base_x_link has visual geometry but no collision geometry. Collision geometry will be left empty. Fix your URDF file by explicitly specifying collision geometry.
+[ERROR] [1797589678.933764652] [moveit_robot_model.robot_model]: Group state 'initial' specifies value for joint 'base_joint1', but that joint is not part of group 'body'
+[ERROR] [1797589678.933915164] [moveit_robot_model.robot_model]: Group state 'initial' specifies value for joint 'base_joint2', but that joint is not part of group 'body'
+[ERROR] [1797589678.933941247] [moveit_robot_model.robot_model]: Group state 'initial' specifies value for joint 'base_joint1', but that joint is not part of group 'dual_arm'
+[ERROR] [1797589678.933952416] [moveit_robot_model.robot_model]: Group state 'initial' specifies value for joint 'base_joint2', but that joint is not part of group 'dual_arm'
+[ERROR] [1797589678.933960961] [moveit_robot_model.robot_model]: Group state 'initial' specifies value for joint 'body_joint1', but that joint is not part of group 'dual_arm'
+[ERROR] [1797589678.933968386] [moveit_robot_model.robot_model]: Group state 'initial' specifies value for joint 'body_joint2', but that joint is not part of group 'dual_arm'
+[INFO] [1797589680.558742594] [moveit_ros.planning_scene_monitor.planning_scene_monitor]: Publishing maintained planning scene on 'monitored_planning_scene'
+[INFO] [1797589680.559069861] [moveit.ros_planning_interface.moveit_cpp]: Listening to '/g01/joint_states' for joint states
+[INFO] [1797589680.560229696] [moveit_ros.current_state_monitor]: Listening to joint states on topic '/g01/joint_states'
+[INFO] [1797589680.560859459] [moveit_ros.planning_scene_monitor.planning_scene_monitor]: Listening to '/attached_collision_object' for attached collision objects
+[INFO] [1797589680.560891686] [moveit_ros.planning_scene_monitor.planning_scene_monitor]: Starting planning scene monitor
+[INFO] [1797589680.561211080] [moveit_ros.planning_scene_monitor.planning_scene_monitor]: Listening to '/planning_scene'
+[INFO] [1797589680.561233771] [moveit_ros.planning_scene_monitor.planning_scene_monitor]: Starting world geometry update monitor for collision objects, attached objects, octomap updates.
+[INFO] [1797589680.561583440] [moveit_ros.planning_scene_monitor.planning_scene_monitor]: Listening to 'collision_object'
+[INFO] [1797589680.561925876] [moveit_ros.planning_scene_monitor.planning_scene_monitor]: Listening to 'planning_scene_world' for planning scene world geometry
+[WARN] [1797589680.565218289] [moveit.ros.occupancy_map_monitor.middleware_handle]: Resolution not specified for Octomap. Assuming resolution = 0.1 instead
+[ERROR] [1797589680.565266230] [moveit.ros.occupancy_map_monitor.middleware_handle]: No 3D sensor plugin(s) defined for octomap updates
+[INFO] [1797589692.882963925] [moveit.ros_planning_interface.moveit_cpp]: Loading planning pipeline 'ompl'
+[INFO] [1797589692.912326055] [moveit.ros_planning.planning_pipeline]: Using planning interface 'OMPL'
+[INFO] [1797589692.923380639] [moveit_ros.add_time_optimal_parameterization]: Param 'ompl.path_tolerance' was set to 0.002000
+[INFO] [1797589692.923437605] [moveit_ros.add_time_optimal_parameterization]: Param 'ompl.resample_dt' was not set. Using default value: 0.100000
+[INFO] [1797589692.923446726] [moveit_ros.add_time_optimal_parameterization]: Param 'ompl.min_angle_change' was not set. Using default value: 0.001000
+[INFO] [1797589692.923520013] [moveit_ros.fix_workspace_bounds]: Param 'ompl.default_workspace_bounds' was not set. Using default value: 10.000000
+[INFO] [1797589692.923546160] [moveit_ros.fix_start_state_bounds]: Param 'ompl.start_state_max_bounds_error' was set to 0.100000
+[INFO] [1797589692.923554321] [moveit_ros.fix_start_state_bounds]: Param 'ompl.start_state_max_dt' was not set. Using default value: 0.500000
+[INFO] [1797589692.923569619] [moveit_ros.fix_start_state_collision]: Param 'ompl.start_state_max_dt' was not set. Using default value: 0.500000
+[INFO] [1797589692.923577652] [moveit_ros.fix_start_state_collision]: Param 'ompl.jiggle_fraction' was set to 0.050000
+[INFO] [1797589692.923612759] [moveit_ros.fix_start_state_collision]: Param 'ompl.max_sampling_attempts' was not set. Using default value: 100
+[INFO] [1797589692.923631705] [moveit.ros_planning.planning_pipeline]: Using planning request adapter 'Add Time Optimal Parameterization'
+[INFO] [1797589692.923640218] [moveit.ros_planning.planning_pipeline]: Using planning request adapter 'Resolve constraint frames to robot links'
+[INFO] [1797589692.923644315] [moveit.ros_planning.planning_pipeline]: Using planning request adapter 'Fix Workspace Bounds'
+[INFO] [1797589692.923648283] [moveit.ros_planning.planning_pipeline]: Using planning request adapter 'Fix Start State Bounds'
+[INFO] [1797589692.923652315] [moveit.ros_planning.planning_pipeline]: Using planning request adapter 'Fix Start State In Collision'
+[INFO] [1797589692.923656092] [moveit.ros_planning.planning_pipeline]: Using planning request adapter 'Fix Start State Path Constraints'
+[INFO] [1797589692.927245850] [moveit.ros_planning_interface.moveit_cpp]: Loading planning pipeline 'pilz_industrial_motion_planner'
+[INFO] [1797589692.937411634] [moveit.pilz_industrial_motion_planner.joint_limits_aggregator]: Reading limits from namespace robot_description_planning
+[INFO] [1797589692.944662069] [moveit.pilz_industrial_motion_planner]: Available plugins: pilz_industrial_motion_planner/PlanningContextLoaderCIRC pilz_industrial_motion_planner/PlanningContextLoaderLIN pilz_industrial_motion_planner/PlanningContextLoaderPTP 
+[INFO] [1797589692.944711195] [moveit.pilz_industrial_motion_planner]: About to load: pilz_industrial_motion_planner/PlanningContextLoaderCIRC
+[INFO] [1797589692.947435132] [moveit.pilz_industrial_motion_planner]: Registered Algorithm [CIRC]
+[INFO] [1797589692.947500291] [moveit.pilz_industrial_motion_planner]: About to load: pilz_industrial_motion_planner/PlanningContextLoaderLIN
+[INFO] [1797589692.949547389] [moveit.pilz_industrial_motion_planner]: Registered Algorithm [LIN]
+[INFO] [1797589692.949596194] [moveit.pilz_industrial_motion_planner]: About to load: pilz_industrial_motion_planner/PlanningContextLoaderPTP
+[INFO] [1797589692.951288438] [moveit.pilz_industrial_motion_planner]: Registered Algorithm [PTP]
+[INFO] [1797589692.951367230] [moveit.ros_planning.planning_pipeline]: Using planning interface 'Pilz Industrial Motion Planner'
+[INFO] [1797589692.952748081] [moveit.ros_planning_interface.moveit_cpp]: Loading planning pipeline 'chomp'
+[INFO] [1797589692.967065347] [moveit.ros_planning.planning_pipeline]: Using planning interface 'CHOMP'
+[INFO] [1797589692.976390115] [moveit_ros.add_time_optimal_parameterization]: Param 'chomp.path_tolerance' was not set. Using default value: 0.100000
+[INFO] [1797589692.976438152] [moveit_ros.add_time_optimal_parameterization]: Param 'chomp.resample_dt' was not set. Using default value: 0.100000
+[INFO] [1797589692.976535282] [moveit_ros.add_time_optimal_parameterization]: Param 'chomp.min_angle_change' was not set. Using default value: 0.001000
+[INFO] [1797589692.976581879] [moveit_ros.fix_workspace_bounds]: Param 'chomp.default_workspace_bounds' was not set. Using default value: 10.000000
+[INFO] [1797589692.976606522] [moveit_ros.fix_start_state_bounds]: Param 'chomp.start_state_max_bounds_error' was set to 0.100000
+[INFO] [1797589692.976616283] [moveit_ros.fix_start_state_bounds]: Param 'chomp.start_state_max_dt' was not set. Using default value: 0.500000
+[INFO] [1797589692.976632733] [moveit_ros.fix_start_state_collision]: Param 'chomp.start_state_max_dt' was not set. Using default value: 0.500000
+[INFO] [1797589692.976639421] [moveit_ros.fix_start_state_collision]: Param 'chomp.jiggle_fraction' was set to 0.050000
+[INFO] [1797589692.976647742] [moveit_ros.fix_start_state_collision]: Param 'chomp.max_sampling_attempts' was not set. Using default value: 100
+[INFO] [1797589692.976663264] [moveit.ros_planning.planning_pipeline]: Using planning request adapter 'Add Time Optimal Parameterization'
+[INFO] [1797589692.976669409] [moveit.ros_planning.planning_pipeline]: Using planning request adapter 'Resolve constraint frames to robot links'
+[INFO] [1797589692.976675105] [moveit.ros_planning.planning_pipeline]: Using planning request adapter 'Fix Workspace Bounds'
+[INFO] [1797589692.976679106] [moveit.ros_planning.planning_pipeline]: Using planning request adapter 'Fix Start State Bounds'
+[INFO] [1797589692.976682914] [moveit.ros_planning.planning_pipeline]: Using planning request adapter 'Fix Start State In Collision'
+[INFO] [1797589692.976686946] [moveit.ros_planning.planning_pipeline]: Using planning request adapter 'Fix Start State Path Constraints'
+[INFO] [1797589693.026266779] [moveit.plugins.moveit_simple_controller_manager]: Added FollowJointTrajectory controller for left_arm_controller
+[INFO] [1797589693.028596786] [moveit.plugins.moveit_simple_controller_manager]: Added FollowJointTrajectory controller for right_arm_controller
+[INFO] [1797589693.030255459] [moveit.plugins.moveit_simple_controller_manager]: Added FollowJointTrajectory controller for base_controller
+[INFO] [1797589693.031773220] [moveit.plugins.moveit_simple_controller_manager]: Added FollowJointTrajectory controller for lift_controller
+[INFO] [1797589693.033239552] [moveit.plugins.moveit_simple_controller_manager]: Added FollowJointTrajectory controller for waist_controller
+[INFO] [1797589693.033525791] [moveit.plugins.moveit_simple_controller_manager]: Returned 5 controllers in list
+[INFO] [1797589693.033675278] [moveit.plugins.moveit_simple_controller_manager]: Returned 5 controllers in list
+[INFO] [1797589693.034248651] [moveit_ros.trajectory_execution_manager]: Trajectory execution is managing controllers
+[INFO] [1797589693.034275886] [move_group.move_group]: MoveGroup debug mode is ON
+[INFO] [1797589693.057364902] [move_group.move_group]: 
+
+********************************************************
+* MoveGroup using: 
+*     - ApplyPlanningSceneService
+*     - ClearOctomapService
+*     - CartesianPathService
+*     - ExecuteTrajectoryAction
+*     - GetPlanningSceneService
+*     - KinematicsService
+*     - MoveAction
+*     - MotionPlanService
+*     - QueryPlannersService
+*     - StateValidationService
+********************************************************
+
+[INFO] [1797589693.057458416] [moveit_move_group_capabilities_base.move_group_context]: MoveGroup context using planning plugin ompl_interface/OMPLPlanner
+[INFO] [1797589693.057476690] [moveit_move_group_capabilities_base.move_group_context]: MoveGroup context initialization complete
+[ERROR] [1797589693.076672683] [moveit_move_group_capabilities_base.move_group_capability]: TF Problem: "world" passed to lookupTransform argument target_frame does not exist. 
+[ERROR] [1797589693.076856863] [moveit_move_group_capabilities_base.move_group_capability]: TF Problem: "world" passed to lookupTransform argument target_frame does not exist. 
+[ERROR] [1797589693.076909764] [moveit_move_group_capabilities_base.move_group_capability]: TF Problem: "world" passed to lookupTransform argument target_frame does not exist. 
+[ERROR] [1797589693.076946728] [moveit_move_group_capabilities_base.move_group_capability]: TF Problem: "world" passed to lookupTransform argument target_frame does not exist. 
+[ERROR] [1797589693.076978604] [moveit_move_group_capabilities_base.move_group_capability]: TF Problem: "world" passed to lookupTransform argument target_frame does not exist. 
+[INFO] [1797589698.089604392] [rclcpp]: signal_handler(SIGINT/SIGTERM)

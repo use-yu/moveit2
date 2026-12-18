@@ -1,0 +1,13 @@
+{
+  "poses": {
+    "NO_SOLUTION": 1,
+    "SUCCESS": 1
+  },
+  "completed": 2,
+  "unique_solutions": 1,
+  "elapsed_s": 131.16097356499813,
+  "candidates": {
+    "FAILED": 14,
+    "SUCCESS": 1
+  }
+}
