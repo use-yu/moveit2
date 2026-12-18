@@ -9,12 +9,42 @@ from scipy.spatial.transform import Rotation
 import box as b
 
 
+class ExecutionLogTests(unittest.TestCase):
+    def test_execution_time_and_joint_motion(self):
+        tr = b.RobotTrajectory()
+        tr.joint_trajectory.joint_names = ["body_joint1", "body_joint2", "l_arm_joint1"]
+        for i, x in enumerate((0., .1, 0.)):
+            tr.joint_trajectory.points.append(b.JointTrajectoryPoint(
+                positions=[x, .2, i * .1], time_from_start=b.Duration(sec=i)))
+        for success in (True, False):
+            node = Mock()
+            node.run_trajectory_action.return_value = success
+            with patch.object(b, "monotonic", side_effect=[10., 12.125]):
+                self.assertEqual(b.BoxNode.execute_trajectory(node, tr, "后退", {}), success)
+            node.run_trajectory_action.assert_called_once_with(tr, 2.)
+            begin, end = [call.args[0] for call in node.get_logger().info.call_args_list]
+            self.assertIn("运动关节 body_joint1, l_arm_joint1，保持关节 body_joint2", begin)
+            self.assertIn("计划时长 2.000 s，执行耗时 2.125 s", end)
+            self.assertIn("[完成]" if success else "[未完成]", end)
+            self.assertEqual(node.log_arrival_error.called, success)
+
+    def test_claw_wait_time(self):
+        node = Mock()
+        node.spin_for.return_value = True
+        with patch.object(b, "monotonic", side_effect=[3., 4.01]):
+            self.assertTrue(b.BoxNode.wait_for_claw(node, b.CLAW_CLOSED))
+        node.command_claw.assert_called_once_with(b.CLAW_CLOSED)
+        node.spin_for.assert_called_once_with(b.CLAW_SETTLE_SEC)
+        self.assertIn("等待耗时 1.010 s", node.get_logger().info.call_args.args[0])
+
+
 class RecognitionTests(unittest.TestCase):
     def setUp(self):
         self.node = Mock(sim=False, marker_ids=(0, 1))
         self.node.move_to_recognition.side_effect = lambda *args: b.BoxNode.move_to_recognition(self.node, *args)
         self.start = {"body_joint1": .08, "body_joint2": .2}
 
+    @patch.object(b, "SIM_MARKER_XYZ_M", (.06834, .030735, .603691))
     def test_sim_uses_tag_one_in_camera_frame(self):
         node = self.node
         node.sim = True
@@ -118,6 +148,41 @@ class MarkerCalibrationTests(unittest.TestCase):
             r0, c0 = b.box_transform_in_tag(0)
             np.testing.assert_allclose(r0.as_matrix(), rotation.as_matrix())
             np.testing.assert_allclose(c0, center)
+
+
+class RetreatTimingTests(unittest.TestCase):
+    def test_local_slowdown_and_reverse(self):
+        u = np.linspace(0., 1., 101)
+        q = np.zeros((len(u), len(b.SHARED_PATH_JOINTS)))
+        q[:, [0, 1, 2, 8]] = (3*u**2 - 2*u**3)[:, None] * [.02, .06, .3, -.3]
+        q[50, 2] += .001
+        path, _, _ = b.joint_path(u, q)
+        for scale in (.3, .7, .1):
+            with self.subTest(scale=scale), patch.object(b, "ARM_SPEED_SCALE", scale):
+                trajectory, progress = b.time_retreat_path(q)
+                points = trajectory.joint_trajectory.points
+                self.assertEqual((progress[0], progress[-1]), (0., 1.))
+                self.assertTrue(np.all(np.diff(progress) > 0))
+                self.assertFalse(np.allclose(progress, np.linspace(0., 1., len(points))))
+                samples = path(progress)
+                for tr, expected in ((trajectory, samples), (b.reverse_joint_trajectory(trajectory), samples[::-1])):
+                    pts = tr.joint_trajectory.points
+                    np.testing.assert_array_equal(np.diff([b.point_time_ns(p) for p in pts]), 10_000_000)
+                    np.testing.assert_allclose([p.positions for p in pts], expected, atol=1e-12)
+                    v, a = b.retreat_peaks(tr)
+                    self.assertLessEqual(v.max(), scale + 1e-9)
+                    self.assertLessEqual(a.max(), scale + 1e-9)
+                old = b.time_shared_body_path(u, q, scale)
+                self.assertLess(len(points), len(old.joint_trajectory.points))
+
+    def test_stationary_and_invalid_scales(self):
+        q = np.zeros((4, len(b.SHARED_PATH_JOINTS)))
+        trajectory, progress = b.time_retreat_path(q)
+        np.testing.assert_allclose(progress, np.linspace(0., 1., 4))
+        self.assertTrue(np.all(np.array(b.retreat_peaks(trajectory)) == 0))
+        for scale in (0., 1.1, float("nan")):
+            with patch.object(b, "ARM_SPEED_SCALE", scale), self.assertRaises(ValueError):
+                b.time_retreat_path(q)
 
 
 class RetreatTests(unittest.TestCase):
@@ -330,13 +395,15 @@ class RetreatTests(unittest.TestCase):
         self.node.tcp_poses.side_effect = decode
         self.node.call_service.return_value = SimpleNamespace(valid=True)
         for use_body in (False, True):
-            trajectory = b.BoxNode.plan_rigid_retreat(self.node, start, self.path, b.ARMS, use_body)
-            self.assertTrue(b.BoxNode.validate_path(self.node, trajectory, start, retreat=self.path))
+            trajectory, progress = b.BoxNode.plan_rigid_retreat(self.node, start, self.path, b.ARMS, use_body)
+            self.assertTrue(b.BoxNode.validate_path(self.node, trajectory, start, retreat=self.path, progress=progress))
+            self.assertFalse(b.BoxNode.validate_path(self.node, trajectory, start, retreat=self.path,
+                                                     progress=np.linspace(0., 1., len(progress))))
             reverse = b.reverse_joint_trajectory(trajectory)
             self.assertTrue(self.path.matches(decode(b.trajectory_state(start, reverse, -1)), 0.))
             points = trajectory.joint_trajectory.points
             points[len(points) // 2].positions[-6] += .003
-            self.assertFalse(b.BoxNode.validate_path(self.node, trajectory, start, retreat=self.path))
+            self.assertFalse(b.BoxNode.validate_path(self.node, trajectory, start, retreat=self.path, progress=progress))
 
 
 if __name__ == "__main__":

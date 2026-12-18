@@ -151,7 +151,7 @@ LEVEL_ROTATION = Rotation.from_matrix([[0, 0, 1], [0, -1, 0], [1, 0, 0]])
 
 # --sim：固定视觉结果，标签在 camera_color_optical_frame 下的原始位姿。
 SIM_MARKER_ID = 1
-SIM_MARKER_XYZ_M = (0.06834, 0.030735, 0.703691)
+SIM_MARKER_XYZ_M = (0.06834, 0.030735, 0.7)
 SIM_MARKER_ROTVEC_RAD = (0.656389, 0.670438, -1.472261)
 
 # 规划组、抱箱 TCP、目标抓取坐标系、预抓取偏移方向。
@@ -173,7 +173,7 @@ PLAN_TIME_SEC = 10.0
 IK_TIMEOUT_SEC = 0.005
 SVC_COMPUTE_IK = "compute_ik"
 SVC_CARTESIAN_PATH = "compute_cartesian_path"
-ARM_SPEED_SCALE = 0.7  # 所有抱箱和返程阶段共用的速度缩放系数
+ARM_SPEED_SCALE = 0.7  # 抱箱和返程共用，后退速度和加速度上限均按此比例缩放
 UNLOAD_PLACE_POSITION_TOLERANCE = 0.001
 UNLOAD_PLACE_ORIENTATION_TOLERANCE = math.radians(0.1)
 UNLOAD_PLACE_ARM_IK_ATTEMPTS = 200
@@ -427,9 +427,8 @@ def load_path_limits(path):
 PATH_VELOCITY_LIMITS, PATH_ACCELERATION_LIMITS = load_path_limits(JOINT_LIMITS_FILE)
 
 
-def time_shared_body_path(times, positions, speed_scale=ARM_SPEED_SCALE):
-    """Fit a smooth joint path and time it for the G01 10 ms torso controllers."""
-    names = SHARED_PATH_JOINTS
+def joint_path(times, positions):
+    """返回起止斜率为零的关节曲线及各区间的一阶、二阶导数绝对值上界。"""
     times = np.asarray(times, dtype=float)
     positions = np.asarray(positions, dtype=float)
     slopes = PchipInterpolator(times, positions).derivative()(times)
@@ -447,16 +446,65 @@ def time_shared_body_path(times, positions, speed_scale=ARM_SPEED_SCALE):
         np.abs((3 * a * extrema + 2 * b) * extrema + c),
     ])
     acceleration = np.maximum(np.abs(2 * b), np.abs(6 * a * span + 2 * b))
+    return path, velocity, acceleration
+
+
+def time_shared_body_path(times, positions, speed_scale=ARM_SPEED_SCALE):
+    """普通联动直线保留原有时间缩放。"""
+    path, velocity, acceleration = joint_path(times, positions)
     velocity_limits = speed_scale * PATH_VELOCITY_LIMITS
     acceleration_limits = speed_scale * PATH_ACCELERATION_LIMITS
     scale = max(1.0, float(np.max(velocity / velocity_limits)),
                 float(np.sqrt(np.max(acceleration / acceleration_limits))))
     sample_count = ceil(times[-1] * scale / CONTROLLER_PERIOD_SEC)
+    return sampled_joint_trajectory(path(np.linspace(0.0, times[-1], sample_count + 1)))
+
+
+def time_retreat_path(positions):
+    """对全部关节统一定时，返回 10 ms 轨迹及各采样点对应的原始路径进度。"""
+    if not 0 < ARM_SPEED_SCALE <= 1:
+        raise ValueError("ARM_SPEED_SCALE 须在 (0, 1] 内")
+    n = len(positions) - 1
+    path, d1, d2 = joint_path(np.arange(n + 1), positions)
+    vmax = ARM_SPEED_SCALE * PATH_VELOCITY_LIMITS
+    amax = ARM_SPEED_SCALE * PATH_ACCELERATION_LIMITS
+
+    # s 为 IK 点序号。每段内 x=(ds/dt)^2 随 s 线性变化，路径加速度为 (x1-x0)/2。
+    # 对整段约束 d1*sqrt(x) <= vmax 和 d2*max(x0,x1) + d1*abs(x1-x0)/2 <= amax。
+    with np.errstate(divide="ignore"):
+        caps = np.minimum((vmax / d1) ** 2, amax / d2).min(axis=1)
+    # 即使整段静止，每个区间也至少分配一个控制周期。
+    x = np.full(n + 1, 1.0 / CONTROLLER_PERIOD_SEC ** 2)
+    x[:-1] = np.minimum(x[:-1], caps)
+    x[1:] = np.minimum(x[1:], caps)
+
+    def reachable(i, neighbor):
+        # 给定较慢一端的速度平方，求同一区间另一端的允许上限。
+        with np.errstate(divide="ignore"):
+            return np.min((amax + 0.5 * d1[i] * neighbor) / (d2[i] + 0.5 * d1[i]))
+
+    for i in range(n):
+        x[i + 1] = min(x[i + 1], reachable(i, x[i]))
+    for i in reversed(range(n)):
+        x[i] = min(x[i], reachable(i, x[i + 1]))
+
+    # 按各段恒定路径加速度积分，总时长向上对齐控制周期。
+    rates = np.sqrt(x)
+    durations = 2 / (rates[:-1] + rates[1:])
+    knots = np.r_[0., np.cumsum(durations)]
+    count = ceil(knots[-1] / CONTROLLER_PERIOD_SEC)
+    t = np.linspace(0., knots[-1], count + 1)
+    idx = np.searchsorted(knots[1:], t, side="right").clip(max=n - 1)
+    dt = t - knots[idx]
+    s = idx + rates[idx] * dt + 0.25 * (x[idx + 1] - x[idx]) * dt ** 2
+    s[0], s[-1] = 0., n
+    return sampled_joint_trajectory(path(s)), s / n
+
+
+def sampled_joint_trajectory(samples):
     trajectory = RobotTrajectory()
     trajectory.joint_trajectory.header.frame_id = SCENE_FRAME
-    trajectory.joint_trajectory.joint_names = list(names)
-    # Positions only: the synchronized samples are also used by the standard arm controllers.
-    samples = path(np.linspace(0.0, times[-1], sample_count + 1))
+    trajectory.joint_trajectory.joint_names = list(SHARED_PATH_JOINTS)
     period_ns = round(CONTROLLER_PERIOD_SEC * 1_000_000_000)
     for index, values in enumerate(samples):
         sec, nanosec = divmod(index * period_ns, 1_000_000_000)
@@ -464,6 +512,18 @@ def time_shared_body_path(times, positions, speed_scale=ARM_SPEED_SCALE):
             positions=values.tolist(), time_from_start=Duration(sec=sec, nanosec=nanosec)
         ))
     return trajectory
+
+
+def retreat_peaks(trajectory):
+    """按下发位置序列差分，返回各关节规划速度、加速度峰值占 YAML 上限的比例。"""
+    joints = trajectory.joint_trajectory
+    indices = [SHARED_PATH_JOINTS.index(name) for name in joints.joint_names]
+    positions = np.asarray([point.positions for point in joints.points])
+    velocities = np.diff(positions, axis=0) / CONTROLLER_PERIOD_SEC
+    accelerations = np.diff(velocities, axis=0, prepend=0., append=0.) / CONTROLLER_PERIOD_SEC
+    v = np.max(np.abs(velocities), axis=0) / PATH_VELOCITY_LIMITS[indices]
+    a = np.max(np.abs(accelerations), axis=0) / PATH_ACCELERATION_LIMITS[indices]
+    return v, a
 
 
 def joint_distance_squared(
@@ -1552,8 +1612,15 @@ class BoxNode(Node):
     def retreat_candidates(self, start, retreat):
         # 优先固定躯干。联动时由一侧先求躯干和手臂，另一侧在同一躯干状态下求解。
         for order, use_body in ((ARMS, False), (ARMS, True), (ARMS[::-1], True)):
-            trajectory = self.plan_rigid_retreat(start, retreat, order, use_body)
-            if trajectory is not None and self.validate_path(trajectory, start, retreat=retreat):
+            result = self.plan_rigid_retreat(start, retreat, order, use_body)
+            if result is None:
+                continue
+            trajectory, progress = result
+            v, a = retreat_peaks(trajectory)
+            if not (np.all(v <= ARM_SPEED_SCALE + 1e-8) and np.all(a <= ARM_SPEED_SCALE + 1e-8)):
+                self.get_logger().error("后退采样轨迹超过关节速度或加速度上限，放弃该候选")
+                continue
+            if self.validate_path(trajectory, start, retreat=retreat, progress=progress):
                 yield trajectory
 
     def plan_rigid_retreat(self, start, retreat, order, use_body):
@@ -1576,23 +1643,28 @@ class BoxNode(Node):
                         return None
                     state[name] = solution[name]
             positions.append([state[name] for name in SHARED_PATH_JOINTS])
-        # 所有关节共用一条时间轴，按 YAML 上限统一拉伸时间。
-        times = np.arange(len(positions)) * CONTROLLER_PERIOD_SEC
-        trajectory = time_shared_body_path(times, positions)
+        trajectory, progress = time_retreat_path(positions)
         if not use_body:
             joints = trajectory.joint_trajectory
             joints.joint_names = list(ARM_JOINTS)
             for point in joints.points:
                 point.positions = point.positions[len(TORSO_JOINTS):]
-        return trajectory
+        return trajectory, progress
 
-    def validate_path(self, trajectory, start, cartesian=None, synchronized=False, *, retreat=None):
+    def validate_path(self, trajectory, start, cartesian=None, synchronized=False, *, retreat=None, progress=None):
         joints = trajectory.joint_trajectory
         names = joints.joint_names
         points = joints.points
         if cartesian is not None:
             stride = round(UNLOAD_PLACE_SELF_COLLISION_SAMPLE_PERIOD / UNLOAD_SYNC_SAMPLE_PERIOD)
             points = [*points[:-1:stride], points[-1]]
+        if retreat is not None:
+            if (progress is None or len(progress) != len(points) or not np.isfinite(progress).all()
+                    or progress[0] != 0 or progress[-1] != 1 or np.any(np.diff(progress) <= 0)):
+                self.get_logger().error("后退轨迹与路径进度不匹配")
+                return False
+        else:
+            progress = np.linspace(0., 1., len(points))
         points = [np.array(p.positions) for p in points]
         request = GetStateValidity.Request()
         # Leaving group_name empty checks collisions for the whole robot.
@@ -1600,7 +1672,7 @@ class BoxNode(Node):
         samples = [(0.0, points[0])]
         for i, (a, b) in enumerate(zip(points, points[1:])):
             count = max(1, ceil(np.max(np.abs(b - a) / step_sizes)))
-            samples.extend(((i + j / count) / (len(points) - 1), a + (b - a) * (j / count))
+            samples.extend((progress[i] + (progress[i + 1] - progress[i]) * (j / count), a + (b - a) * (j / count))
                            for j in range(1, count + 1))
         for index, (fraction, point) in enumerate(samples):
             state = {**start, **dict(zip(names, point.tolist()))}
@@ -1844,6 +1916,31 @@ class BoxNode(Node):
             )
 
     def execute_trajectory(self, trajectory, label, start):
+        joints = trajectory.joint_trajectory
+        duration = _trajectory_duration_seconds(joints.points[-1])
+        # 按整段位置极差区分运动和保持关节，包含中途运动后回到起点的关节。
+        spans = np.ptp([point.positions for point in joints.points], axis=0)
+        moving, holding = [], []
+        for name, span in zip(joints.joint_names, spans, strict=True):
+            (moving if span > 1e-6 else holding).append(name)
+        log = self.get_logger()
+        log.info(f"[开始] {label}，计划时长 {duration:.3f} s，轨迹关节 {len(joints.joint_names)} 个，"
+                 f"运动关节 {', '.join(moving) or '无'}，保持关节 {', '.join(holding) or '无'}")
+
+        # 从发送目标到收到 MoveIt 结果，排除交互等待、规划及结束后的 FK 检查。
+        started = monotonic()
+        success = False
+        try:
+            success = self.run_trajectory_action(trajectory, duration)
+        finally:
+            elapsed = monotonic() - started
+            status = "完成" if success else "未完成"
+            log.info(f"[{status}] {label}，计划时长 {duration:.3f} s，执行耗时 {elapsed:.3f} s")
+        if success:
+            self.log_arrival_error(label, trajectory_state(start, trajectory, -1))
+        return success
+
+    def run_trajectory_action(self, trajectory, duration):
         send = self.execution_client.send_goal_async(ExecuteTrajectory.Goal(trajectory=trajectory))
         goal = self.wait_result(send, "发送轨迹", TIMEOUT_SEC)
         if goal is None:
@@ -1859,7 +1956,6 @@ class BoxNode(Node):
         if not goal.accepted:
             self.get_logger().error("MoveIt 拒绝轨迹执行")
             return False
-        duration = point_time_ns(trajectory.joint_trajectory.points[-1]) * 1e-9
         try:
             result = self.wait_result(goal.get_result_async(), "执行轨迹", 2 * duration + 10.0)
         except (KeyboardInterrupt, ExternalShutdownException):
@@ -1875,7 +1971,6 @@ class BoxNode(Node):
                 f"轨迹执行失败，状态 {result.status}，错误码 {result.result.error_code.val}"
             )
             return False
-        self.log_arrival_error(label, trajectory_state(start, trajectory, -1))
         return True
 
     def prepare_transfer_for_execution(self, stages, actual, moves, measured_poses=None):
@@ -1948,8 +2043,18 @@ class BoxNode(Node):
         return rclpy.ok()
 
     def command_claw(self, value):
+        started = monotonic()
         self.claw_publisher.publish(Float32(data=value))
-        self.get_logger().info(f"已向 {CLAW_TOPIC} 发布夹爪指令 {value:g}")
+        self.get_logger().info(f"已向 {CLAW_TOPIC} 发布夹爪指令 {value:g}，"
+                               f"发布耗时 {(monotonic() - started) * 1000:.3f} ms（无关节反馈）")
+
+    def wait_for_claw(self, value):
+        started = monotonic()
+        self.command_claw(value)
+        settled = self.spin_for(CLAW_SETTLE_SEC)
+        action = "闭合夹爪" if value == CLAW_CLOSED else "松开夹爪"
+        self.get_logger().info(f"{action}，指令及等待耗时 {monotonic() - started:.3f} s（无关节反馈）")
+        return settled
 
     def move_mobile_after_placement(self):
         speed = Twist(linear=Vector3(y=MOBILE_SPEED_Y_MPS))
@@ -1966,6 +2071,8 @@ class BoxNode(Node):
         finally:
             if rclpy.ok():
                 self.mobile_speed_publisher.publish(Twist())
+            self.get_logger().info(f"底盘横移（速度指令，无关节轨迹），计划时长 {MOBILE_SPEED_DURATION_SEC:.3f} s，"
+                                   f"指令耗时 {monotonic() - start:.3f} s")
 
     def return_box(self, stages, confirm):
         # 倒放实际执行的六段直线，最后停在取箱预备位。
@@ -1997,8 +2104,7 @@ class BoxNode(Node):
                 claw_label, value = claw_step
                 if confirm is not None and not confirm(f"按回车{claw_label}，输入 q 退出："):
                     return
-                self.command_claw(value)
-                if not self.spin_for(CLAW_SETTLE_SEC):
+                if not self.wait_for_claw(value):
                     return
 
     def pick_box(self, confirm=None, release_z_m=RELEASE_Z_M):
@@ -2057,6 +2163,13 @@ class BoxNode(Node):
                     return
                 stages[index:] = remaining_stages
                 _, trajectory, start, _ = stages[index]
+            if index == 3:
+                v, a = retreat_peaks(trajectory)
+                details = "，".join(f"{name} {speed:.1%}/{accel:.1%}"
+                                   for name, speed, accel in zip(trajectory.joint_trajectory.joint_names, v, a))
+                self.get_logger().info(
+                    f"后退局部定时，规划峰值占 YAML 上限（速度/加速度，"
+                    f"统一限制 {ARM_SPEED_SCALE:.0%}）{details}")
             if index == 1:
                 # The box is out of the scene after contact; require a fresh detection for a new pick.
                 self.box_collision = None
@@ -2067,13 +2180,8 @@ class BoxNode(Node):
             if not self.execute_trajectory(trajectory, label, start):
                 return
             print(f"{GREEN}已完成{label}{RESET}")
-            if index == 2:
-                # 抬升成功后合爪，再后退。
-                self.command_claw(CLAW_CLOSED)
-            elif index == 4:
-                # 到达放箱高度后松爪，再下降并张开双臂。
-                self.command_claw(CLAW_OPEN)
-            if index in (2, 4) and not self.spin_for(CLAW_SETTLE_SEC):
+            # 抬升后合爪，下降到放箱高度后松爪。
+            if index in (2, 4) and not self.wait_for_claw(CLAW_CLOSED if index == 2 else CLAW_OPEN):
                 return
 
         if confirm is not None and not confirm(f"按回车移动底盘 {MOBILE_SPEED_DURATION_SEC:g} 秒，输入 q 退出："):
