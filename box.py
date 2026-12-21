@@ -15,6 +15,7 @@
 
 菜单：1 腰部和升降归零后识别，5 腰部归零、升降到 0.15 m 后识别。
 2 规划并执行抱箱，3 添加桌板，4 按高位松爪高度规划并执行抱箱，0 清除障碍物，q 退出。
+6 用固定 IK 初值规划并执行抱箱，只尝试纯双臂和左臂主导联动。
 --interactive 会在识别位运动、抱箱、底盘移动和返程动作前等待回车确认。
 
 输入 1 或 5 后，在另一终端查看标签坐标（仿真使用 aruco_1）：
@@ -151,7 +152,7 @@ LEVEL_ROTATION = Rotation.from_matrix([[0, 0, 1], [0, -1, 0], [1, 0, 0]])
 
 # --sim：固定视觉结果，标签在 camera_color_optical_frame 下的原始位姿。
 SIM_MARKER_ID = 1
-SIM_MARKER_XYZ_M = (0.06834, 0.030735, 0.72)
+SIM_MARKER_XYZ_M = (0.06834, 0.030735, 0.6)
 SIM_MARKER_ROTVEC_RAD = (0.656389, 0.670438, -1.472261)
 
 # 规划组、抱箱 TCP、目标抓取坐标系、预抓取偏移方向。
@@ -161,6 +162,12 @@ ARMS = (
 )
 GRASP_BASE_FRAMES = {frame: f"{link[0]}_base_link" for _, link, frame, _ in ARMS}
 ARM_JOINTS = tuple(f"{side}_arm_joint{i}" for side in "lr" for i in range(1, 7))
+FIXED_ARM_SEED = dict(zip(ARM_JOINTS, map(math.radians, (
+    # 32, -51, -52, -78, -57, -136,
+    # -33, 47, 46, 86, 57, -45,
+    19, -36, -81, -64, -29, -136,
+    -20, 31, 76, 74, 29, -45,
+)), strict=True))
 TORSO_JOINTS = ("body_joint1", "body_joint2")
 RECOGNITION_LIFT_M = {"1": 0.0, "5": 0.15}  # 升降绝对位置，腰部均为 0 rad
 BODY_JOINTS = ("base_joint1", "base_joint2", "body_joint1", "body_joint2", "head_joint")
@@ -808,6 +815,7 @@ class BoxNode(Node):
     def __init__(self, sim=False):
         super().__init__("aruco_box_obstacle")
         self.sim = sim
+        self.fixed_seed = False
         requested = self.declare_parameter("marker_id", -1).value
         if self.sim:
             if requested not in (-1, SIM_MARKER_ID):
@@ -1578,7 +1586,8 @@ class BoxNode(Node):
         path = self.plan_cartesian(start, targets, cache, speed_scale=speed_scale)
         if path is not None and self.validate_path(path, start, (starts, targets), synchronized):
             yield path
-        for lead, follow in (ARMS, ARMS[::-1]):
+        orders = (ARMS,) if self.fixed_seed else (ARMS, ARMS[::-1])
+        for lead, follow in orders:
             path = self.plan_shared_body_line(start, starts, targets, lead, follow, speed_scale=speed_scale)
             if path is not None and self.validate_path(path, start, (starts, targets), synchronized):
                 yield path
@@ -1611,7 +1620,10 @@ class BoxNode(Node):
 
     def retreat_candidates(self, start, retreat):
         # 优先固定躯干。联动时由一侧先求躯干和手臂，另一侧在同一躯干状态下求解。
-        for order, use_body in ((ARMS, False), (ARMS, True), (ARMS[::-1], True)):
+        modes = [(ARMS, False), (ARMS, True)]
+        if not self.fixed_seed:
+            modes.append((ARMS[::-1], True))
+        for order, use_body in modes:
             result = self.plan_rigid_retreat(start, retreat, order, use_body)
             if result is None:
                 continue
@@ -1700,7 +1712,35 @@ class BoxNode(Node):
         self.get_logger().error("箱体碰撞体恢复失败，请输入 1 或 5 重新识别")
         return False
 
+    def fixed_pregrasp_candidates(self, current, pregrasp):
+        """每种模式只求一次，纯臂保持实测躯干，联动从零位开始求解。"""
+        (left_group, left_link, left_frame, _), (right_group, right_link, right_frame, _) = ARMS
+        for group, lead, names in (
+            ("dual_arm", left_group, ARM_JOINTS),
+            ("dual_arm_body", "left_body", SHARED_PATH_JOINTS),
+        ):
+            seed = {**current, **FIXED_ARM_SEED}
+            if lead == "left_body":
+                seed.update(dict.fromkeys(TORSO_JOINTS, 0.0))
+            left = self._solve_ik(lead, left_link, pregrasp[left_frame], seed, plan_frame=SCENE_FRAME)
+            if left is None or not all(name in left for name in names[:-6]):
+                self.get_logger().warning(f"{group} 固定初值左臂 IK 失败")
+                continue
+            target = {name: left[name] for name in names[:-6]}
+            # 右臂沿用指定初值，联动时跟随左臂求出的腰部和升降。
+            right_seed = {**seed, **target} if lead == "left_body" else seed
+            right = self._solve_ik(right_group, right_link, pregrasp[right_frame], right_seed,
+                                   plan_frame=SCENE_FRAME)
+            if right is None or not all(name in right for name in ARM_JOINTS[6:]):
+                self.get_logger().warning(f"{group} 固定初值右臂 IK 失败")
+                continue
+            target.update({name: right[name] for name in ARM_JOINTS[6:]})
+            yield group, names, target, f"{group} 固定初值"
+
     def pregrasp_candidates(self, current, pregrasp):
+        if self.fixed_seed:
+            yield from self.fixed_pregrasp_candidates(current, pregrasp)
+            return
         log = self.get_logger()
         left_names, right_names = ARM_JOINTS[:6], ARM_JOINTS[6:]
         (left_group, left_link, left_frame, _), (right_group, right_link, right_frame, _) = ARMS
@@ -1874,7 +1914,7 @@ class BoxNode(Node):
                 ("移动到预备位", preparation, current, None),
                 *lines,
             ]
-        log.error("[unload] 左点1/右点2 的纯臂及 dual_arm_body 多构型全部失败")
+        log.error("[unload] 左点1/右点2 的纯臂及 dual_arm_body 候选全部失败")
         return None
 
     def plan_box_lines(self, start, collision, pregrasp, grasp, moves, cache):
@@ -2107,7 +2147,15 @@ class BoxNode(Node):
                 if not self.wait_for_claw(value):
                     return
 
-    def pick_box(self, confirm=None, release_z_m=RELEASE_Z_M):
+    def pick_box(self, confirm=None, release_z_m=RELEASE_Z_M, *, fixed_seed=False):
+        # 执行时可能从实测位姿重新规划，整个动作期间沿用同一模式。
+        self.fixed_seed = fixed_seed
+        try:
+            return self._pick_box(confirm, release_z_m)
+        finally:
+            self.fixed_seed = False
+
+    def _pick_box(self, confirm, release_z_m):
         collision = self.box_collision
         if collision is None:
             self.get_logger().error("请先输入 1 或 5 识别并添加箱体")
@@ -2119,7 +2167,11 @@ class BoxNode(Node):
         current = self.read_joints()
         if current is None:
             return
+        started = monotonic()
         stages = self.plan_box_pick(current, collision, moves)
+        elapsed = monotonic() - started
+        result = "成功" if stages is not None else "失败"
+        print(f"抱箱规划{result}，总求解时间 {elapsed:.3f} s", flush=True)
         if stages is None:
             self.get_logger().error("抱箱和放箱路径未全部通过规划检查")
             return
@@ -2301,7 +2353,7 @@ def main():
     confirm_motion = confirm if options.interactive else None
     try:
         while rclpy.ok():
-            print("输入 1 腰部和升降归零后识别，2 规划抱箱，3 添加桌板，4 规划抱箱（高位松爪），5 腰部归零、升降至 0.15 m 后识别，0 清除，q 退出：", end="", flush=True)
+            print("输入 1 腰部和升降归零后识别，2 规划抱箱，3 添加桌板，4 规划抱箱（高位松爪），5 腰部归零、升降至 0.15 m 后识别，6 固定初值规划并执行抱箱，0 清除，q 退出：", end="", flush=True)
             command = read_command()
             if command in RECOGNITION_LIFT_M:
                 node.add_box(RECOGNITION_LIFT_M[command], confirm_motion)
@@ -2311,6 +2363,8 @@ def main():
                 node.add_table()
             elif command == "4":
                 node.pick_box(confirm_motion, release_z_m=HIGH_RELEASE_Z_M)
+            elif command == "6":
+                node.pick_box(confirm_motion, fixed_seed=True)
             elif command == "0":
                 node.clear_scene()
             elif command == "q":

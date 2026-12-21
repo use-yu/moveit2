@@ -9,6 +9,53 @@ from scipy.spatial.transform import Rotation
 import box as b
 
 
+class FixedSeedTests(unittest.TestCase):
+    def test_seeds_and_body_following(self):
+        node = Mock(fixed_seed=True)
+        node.fixed_pregrasp_candidates.side_effect = lambda *args: b.BoxNode.fixed_pregrasp_candidates(node, *args)
+        current = dict.fromkeys(b.SHARED_PATH_JOINTS, .15)
+        poses = {frame: object() for _, _, frame, _ in b.ARMS}
+        left = dict.fromkeys(b.ARM_JOINTS[:6], .3)
+        right = dict.fromkeys(b.ARM_JOINTS[6:], -.4)
+        body = dict(body_joint1=.07, body_joint2=-.1)
+        node._solve_ik.side_effect = [left, right, {**left, **body}, right]
+        candidates = b.BoxNode.pregrasp_candidates(node, current, poses)
+        self.assertEqual(next(candidates)[:3], ("dual_arm", b.ARM_JOINTS, {**left, **right}))
+        self.assertEqual(node._solve_ik.call_count, 2)
+        self.assertEqual(next(candidates)[:3], ("dual_arm_body", b.SHARED_PATH_JOINTS, {**body, **left, **right}))
+        self.assertEqual(list(candidates), [])
+        node._solve_ik_candidates_from_seed.assert_not_called()
+        calls = node._solve_ik.call_args_list
+        self.assertEqual([c.args[0] for c in calls], ["left_arm", "right_arm", "left_body", "right_arm"])
+        seeds = [c.args[3] for c in calls]
+        for seed in seeds[:3]:
+            np.testing.assert_allclose(np.rad2deg([seed[n] for n in b.ARM_JOINTS]),
+                                       [32, -51, -52, -78, -57, -136, -33, 47, 46, 86, 57, -45])
+        for seed, value in zip(seeds, [.15, .15, 0.]):
+            self.assertEqual([seed[n] for n in b.TORSO_JOINTS], [value, value])
+        self.assertEqual(seeds[3], {**seeds[2], **left, **body})
+
+    def test_no_right_lead(self):
+        node = Mock(fixed_seed=True)
+        node.plan_cartesian.return_value = node.plan_shared_body_line.return_value = None
+        node.plan_rigid_retreat.return_value = None
+        self.assertEqual(list(b.BoxNode.cartesian_candidates(node, {}, {}, {})), [])
+        node.plan_shared_body_line.assert_called_once_with({}, {}, {}, *b.ARMS, speed_scale=b.ARM_SPEED_SCALE)
+        self.assertEqual(list(b.BoxNode.retreat_candidates(node, {}, None)), [])
+        self.assertEqual([c.args[2:] for c in node.plan_rigid_retreat.call_args_list],
+                         [(b.ARMS, False), (b.ARMS, True)])
+
+    def test_failure_reports_duration_and_resets_mode(self):
+        node = Mock()
+        node._pick_box.side_effect = lambda *args: b.BoxNode._pick_box(node, *args)
+        node.plan_box_pick.return_value = None
+        with patch.object(b, "monotonic", side_effect=[1., 2.25]), patch("builtins.print") as output:
+            b.BoxNode.pick_box(node, fixed_seed=True)
+        output.assert_called_once_with("抱箱规划失败，总求解时间 1.250 s", flush=True)
+        self.assertFalse(node.fixed_seed)
+        node.execute_trajectory.assert_not_called()
+
+
 class ExecutionLogTests(unittest.TestCase):
     def test_execution_time_and_joint_motion(self):
         tr = b.RobotTrajectory()
