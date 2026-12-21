@@ -16,6 +16,7 @@
 菜单：1 腰部和升降归零后识别，5 腰部归零、升降到 0.15 m 后识别。
 2 规划并执行抱箱，3 添加桌板，4 按高位松爪高度规划并执行抱箱，0 清除障碍物，q 退出。
 6 用固定 IK 初值规划并执行抱箱，只尝试纯双臂和左臂主导联动。
+7 单次底盘相对移动，输入方向和正数（平移默认米，可写 cm，旋转用度），回车直接发送。
 --interactive 会在识别位运动、抱箱、底盘移动和返程动作前等待回车确认。
 
 输入 1 或 5 后，在另一终端查看标签坐标（仿真使用 aruco_1）：
@@ -84,7 +85,7 @@ from scipy.interpolate import CubicHermiteSpline, PchipInterpolator
 from scipy.spatial.transform import Rotation
 from sensor_msgs.msg import JointState
 from shape_msgs.msg import SolidPrimitive
-from std_msgs.msg import ColorRGBA, Float32, Float64MultiArray
+from std_msgs.msg import ColorRGBA, Float32, Float64MultiArray, String
 from visualization_msgs.msg import Marker, MarkerArray
 from tf2_ros import TransformBroadcaster
 from trajectory_msgs.msg import JointTrajectoryPoint
@@ -216,6 +217,9 @@ CLAW_OPEN = 45.0
 CLAW_CLOSED = -20.0
 CLAW_SETTLE_SEC = 1.0
 MOBILE_SPEED_TOPIC = "/mobile_set_speed"
+MANUAL_MOVE_TOPIC = "/maincontrol/seer/relative_navigation/manual_move"
+MANUAL_MOVE_RESULT_TOPIC = MANUAL_MOVE_TOPIC + "_result"
+MANUAL_MOVE_TIMEOUT_SEC = 120.0
 MOBILE_SPEED_Y_MPS = -0.05
 MOBILE_SPEED_DURATION_SEC = 6
 MOBILE_SPEED_RATE_HZ = 10
@@ -811,6 +815,59 @@ def box_markers(collision):
     return markers
 
 
+def manual_move_payload(command):
+    """每条指令只允许一个方向，正负号由方向决定。"""
+    directions = {
+        "前": ("x", 1), "前进": ("x", 1), "w": ("x", 1),
+        "后": ("x", -1), "后退": ("x", -1), "s": ("x", -1),
+        "左": ("y", 1), "左移": ("y", 1), "a": ("y", 1),
+        "右": ("y", -1), "右移": ("y", -1), "d": ("y", -1),
+        "逆时针": ("angle", 1), "左转": ("angle", 1), "q": ("angle", 1),
+        "顺时针": ("angle", -1), "右转": ("angle", -1), "e": ("angle", -1),
+    }
+    match = re.fullmatch(r"([^\d.\s]+)\s*([0-9]+(?:\.[0-9]*)?|\.[0-9]+)\s*(cm|厘米|m|米|°|度)?",
+                         command.strip().lower())
+    if not match or match[1] not in directions:
+        raise ValueError("方向或数值无效，例如 前 0.1、左移 10cm、顺时针 90")
+    key, sign = directions[match[1]]
+    value, unit = float(match[2]), match[3]
+    if key == "angle":
+        if unit not in (None, "°", "度"):
+            raise ValueError("旋转角度请用度")
+    elif unit in ("cm", "厘米"):
+        value /= 100
+    elif unit not in (None, "m", "米"):
+        raise ValueError("平移距离请用米或厘米")
+    if not isfinite(value) or value <= 0:
+        raise ValueError("请输入有限正数")
+    return {key: sign * value}
+
+
+def manual_move_state(raw):
+    """只识别明确的状态词，不把受理、数字状态码或未知回执当成成功。"""
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        data = raw
+    if isinstance(data, dict):
+        if data.get("running") is True or data.get("finished") is False or data.get("done") is False:
+            return "running"
+        data = next((data[k] for k in ("status", "state", "phase", "result") if k in data), None)
+    if not isinstance(data, str):
+        return None
+    status = data.strip().lower()
+    if status in ("running", "executing", "in_progress", "moving", "执行中", "移动中"):
+        return "running"
+    if status in ("failed", "failure", "error", "aborted", "rejected", "canceled", "cancelled",
+                  "失败", "执行失败", "已取消"):
+        return "failed"
+    if status in ("success", "succeeded", "成功", "执行成功"):
+        return "success"
+    if status in ("finished", "done", "completed", "完成", "已完成", "执行结束"):
+        return "finished"
+    return None
+
+
 class BoxNode(Node):
     def __init__(self, sim=False):
         super().__init__("aruco_box_obstacle")
@@ -848,6 +905,10 @@ class BoxNode(Node):
         self.execution_client = ActionClient(self, ExecuteTrajectory, "execute_trajectory")
         self.claw_publisher = self.create_publisher(Float32, CLAW_TOPIC, 10)
         self.mobile_speed_publisher = self.create_publisher(Twist, MOBILE_SPEED_TOPIC, 10)
+        self.manual_move_publisher = self.create_publisher(String, MANUAL_MOVE_TOPIC, 1)
+        self.manual_move_results = None
+        self.manual_move_subscription = self.create_subscription(
+            String, MANUAL_MOVE_RESULT_TOPIC, self.on_manual_move_result, 10)
 
     def select_marker(self, marker_id):
         self.marker_id = marker_id
@@ -2096,6 +2157,49 @@ class BoxNode(Node):
         self.get_logger().info(f"{action}，指令及等待耗时 {monotonic() - started:.3f} s（无关节反馈）")
         return settled
 
+    def on_manual_move_result(self, msg):
+        self.get_logger().info(f"底盘移动回执原文：{msg.data}")
+        if self.manual_move_results is not None:
+            self.manual_move_results.put(msg.data)
+
+    def manual_move(self, command):
+        log = self.get_logger()
+        try:
+            payload = manual_move_payload(command)
+        except ValueError as error:
+            log.error(str(error))
+            return
+        deadline = monotonic() + 3.0
+        while not (self.manual_move_publisher.get_subscription_count()
+                   and self.count_publishers(MANUAL_MOVE_RESULT_TOPIC)):
+            if not rclpy.ok() or monotonic() >= deadline:
+                log.error("未连接到底盘指令订阅端或回执发布端，未发送")
+                return
+            rclpy.spin_once(self, timeout_sec=0.1)
+
+        message = String(data=json.dumps(payload, allow_nan=False))
+        self.manual_move_results = SimpleQueue()
+        try:
+            started = monotonic()
+            self.manual_move_publisher.publish(message)
+            log.info(f"已发送底盘相对移动 {message.data}，等待回执")
+            while rclpy.ok() and monotonic() - started < MANUAL_MOVE_TIMEOUT_SEC:
+                try:
+                    state = manual_move_state(self.manual_move_results.get_nowait())
+                except Empty:
+                    rclpy.spin_once(self, timeout_sec=0.1)
+                    continue
+                if state in ("success", "finished", "failed"):
+                    label = {"success": "执行成功", "finished": "执行结束", "failed": "失败或取消"}[state]
+                    text = f"底盘移动{label}，耗时 {monotonic() - started:.2f} s"
+                    (log.error if state == "failed" else log.info)(text)
+                    return
+                if state is None:
+                    log.warning("未识别回执状态，继续等待明确结束消息")
+            log.warning("未确认底盘移动结束，停止等待。未发送停车指令，请核实底盘状态")
+        finally:
+            self.manual_move_results = None
+
     def move_mobile_after_placement(self):
         speed = Twist(linear=Vector3(y=MOBILE_SPEED_Y_MPS))
         period = 1.0 / MOBILE_SPEED_RATE_HZ
@@ -2353,7 +2457,7 @@ def main():
     confirm_motion = confirm if options.interactive else None
     try:
         while rclpy.ok():
-            print("输入 1 腰部和升降归零后识别，2 规划抱箱，3 添加桌板，4 规划抱箱（高位松爪），5 腰部归零、升降至 0.15 m 后识别，6 固定初值规划并执行抱箱，0 清除，q 退出：", end="", flush=True)
+            print("输入 1 腰部和升降归零后识别，2 规划抱箱，3 添加桌板，4 规划抱箱（高位松爪），5 腰部归零、升降至 0.15 m 后识别，6 固定初值规划并执行抱箱，7 底盘相对移动，0 清除，q 退出：", end="", flush=True)
             command = read_command()
             if command in RECOGNITION_LIFT_M:
                 node.add_box(RECOGNITION_LIFT_M[command], confirm_motion)
@@ -2365,6 +2469,12 @@ def main():
                 node.pick_box(confirm_motion, release_z_m=HIGH_RELEASE_Z_M)
             elif command == "6":
                 node.pick_box(confirm_motion, fixed_seed=True)
+            elif command == "7":
+                print("前/后/左/右 + 距离（默认米），逆时针/顺时针 + 角度（度）。"
+                      "例如 前 10cm、左 0.1、顺时针 90，回车发送，q 返回：", end="", flush=True)
+                move = read_command()
+                if move not in ("", "q"):
+                    node.manual_move(move)
             elif command == "0":
                 node.clear_scene()
             elif command == "q":

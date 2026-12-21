@@ -9,6 +9,41 @@ from scipy.spatial.transform import Rotation
 import box as b
 
 
+class ManualMoveTests(unittest.TestCase):
+    def test_direction_units(self):
+        for command, expected in (
+            ("前进 10cm", {"x": .1}), ("后 0.1", {"x": -.1}),
+            ("左移10厘米", {"y": .1}), ("右 .1m", {"y": -.1}),
+            ("逆时针 90°", {"angle": 90}), ("顺时针 90", {"angle": -90}),
+        ):
+            self.assertEqual(b.manual_move_payload(command), expected)
+        for invalid in ("前 -1", "左 0", "后 nan", "右转 2m", "左 30度", "前 1 左 2"):
+            with self.assertRaises(ValueError):
+                b.manual_move_payload(invalid)
+
+    def test_wait_for_terminal_result(self):
+        for status, label in (("succeeded", "执行成功"), ("failed", "失败或取消"), ("finished", "执行结束")):
+            node = Mock()
+            replies = iter(['{"status":"running"}', '{"status":1}', '{"status":"' + status + '"}'])
+
+            def receive(node, timeout_sec):
+                b.BoxNode.on_manual_move_result(node, b.String(data=next(replies)))
+
+            with patch.object(b.rclpy, "ok", return_value=True), patch.object(b.rclpy, "spin_once", receive):
+                b.BoxNode.manual_move(node, "右 10cm")
+            node.manual_move_publisher.publish.assert_called_once_with(b.String(data='{"y": -0.1}'))
+            log = node.get_logger()
+            self.assertIn(label, (log.error if status == "failed" else log.info).call_args.args[0])
+            self.assertIsNone(node.manual_move_results)
+
+    def test_timeout_does_not_resend(self):
+        node = Mock()
+        with patch.object(b.rclpy, "ok", return_value=True), patch.object(b, "MANUAL_MOVE_TIMEOUT_SEC", 0):
+            b.BoxNode.manual_move(node, "前 0.1")
+        node.manual_move_publisher.publish.assert_called_once()
+        self.assertIn("未确认", node.get_logger().warning.call_args.args[0])
+
+
 class FixedSeedTests(unittest.TestCase):
     def test_seeds_and_body_following(self):
         node = Mock(fixed_seed=True)
