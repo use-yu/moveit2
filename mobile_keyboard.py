@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """终端控制全向底盘。先用 python3 mobile_keyboard.py --dry-run 查看速度。
+持续组合键建议使用 python3 mobile_keyboard.py --window --dry-run。
 实机先 source /opt/ros/humble/setup.bash，再运行 python3 mobile_keyboard.py。
 请勿与 box.py 同时控制底盘，确认驱动已配置通信超时停车。
 """
@@ -16,16 +17,22 @@ TOPIC = "/mobile_set_speed"
 PERIOD = 0.1  # 10 Hz
 FIRST_KEY_TIMEOUT = 0.75  # 首次按下后等待键盘开始自动重复
 KEY_TIMEOUT = 0.22  # 已连续收到同方向按键后的超时
-SPEED = 0.05  # m/s
+SPEED = 0.2  # m/s
 YAW_RATE = 0.20  # rad/s 
-MAX_ACCEL = (1.0, 1.0, 0.80)  # x、y、旋转，单位 m/s² 或 rad/s²
+MAX_ACCEL = (0.50, 0.50, 0.80)  # x、y、旋转，单位 m/s² 或 rad/s²
 MAX_JERK = (1.0, 1.0, 4.0)  # m/s³ 或 rad/s³
 ZERO = (0.0, 0.0, 0.0)
-DIRECTIONS = {
-    "w": (SPEED, 0.0, 0.0), "s": (-SPEED, 0.0, 0.0),
-    "a": (0.0, SPEED, 0.0), "d": (0.0, -SPEED, 0.0),
-    "q": (0.0, 0.0, YAW_RATE), "e": (0.0, 0.0, -YAW_RATE),
-}
+MOVE_KEYS = "wsadqe"
+HELP = "W/S 前后  A/D 左右  Q/E 旋转  X 平滑停车  空格立即置零  Esc 退出"
+
+
+def target_velocity(pressed):
+    x = ("w" in pressed) - ("s" in pressed)
+    y = ("a" in pressed) - ("d" in pressed)
+    yaw = ("q" in pressed) - ("e" in pressed)
+    # 斜向移动保持与直行相同的目标合速度。
+    scale = SPEED / max(1.0, math.hypot(x, y))
+    return x * scale, y * scale, yaw * YAW_RATE
 
 
 class Axis:
@@ -81,41 +88,121 @@ def keyboard():
         termios.tcsetattr(fd, termios.TCSAFLUSH, saved)
 
 
+class Motion:
+    def __init__(self, publish):
+        self.axes = [Axis(a, j) for a, j in zip(MAX_ACCEL, MAX_JERK)]
+        self.publish = publish
+
+    def stop(self):
+        for axis in self.axes:
+            axis.reset()
+        self.publish(ZERO)
+
+    def step(self, pressed):
+        target = target_velocity(pressed)
+        v = tuple(axis.step(goal) for axis, goal in zip(self.axes, target))
+        self.publish(v)
+        return v
+
+    def stopped(self):
+        return all(axis.velocity == axis.accel == 0 for axis in self.axes)
+
+
+def status(v):
+    return f"vx={v[0]:+.4f} m/s  vy={v[1]:+.4f} m/s  wz={v[2]:+.4f} rad/s"
+
+
 def control(publish):
-    axes = [Axis(a, j) for a, j in zip(MAX_ACCEL, MAX_JERK)]
-    target = ZERO
-    expires = 0.0
+    motion = Motion(publish)
+    expires = {}
     exiting = False
     with keyboard() as fd:
-        print("W/S 前后  A/D 左右  Q/E 左右旋转  X 平滑停车  空格立即置零")
-        print("Esc 平滑退出  Ctrl+C 置零退出。长按移动，停止重复按键后自动减速。")
-        print(f"终端无法检测松键，单击后约 {FIRST_KEY_TIMEOUT:g} 秒开始减速，长按松开后约 {KEY_TIMEOUT:g} 秒。")
+        print(HELP)
+        print(f"终端按键独立超时，首次 {FIRST_KEY_TIMEOUT:g} 秒，重复 {KEY_TIMEOUT:g} 秒。"
+              "持续组合键建议使用 --window。")
         while True:
             now = time.monotonic()
-            if now >= expires:
-                target = ZERO
-            keys = os.read(fd, 4096).lower()
-            if b' ' in keys:
-                for axis in axes:
-                    axis.reset()
-                target = ZERO
+            expires = {k: end for k, end in expires.items() if now < end}
+            keys = os.read(fd, 4096).decode("ascii", errors="ignore").lower()
+            if " " in keys:
+                expires.clear()
+                motion.stop()
                 termios.tcflush(fd, termios.TCIFLUSH)
-            elif b'\x1b' in keys:
-                exiting = True
-                target = ZERO
-            elif keys and not exiting:
-                new_target = DIRECTIONS.get(chr(keys[-1]), ZERO)
-                repeating = new_target == target or keys.endswith(keys[-1:] * 2)
-                expires = now + (KEY_TIMEOUT if repeating else FIRST_KEY_TIMEOUT)
-                target = new_target
-
-            v = tuple(axis.step(goal) for axis, goal in zip(axes, target))
-            publish(v)
-            print(f"\rvx={v[0]:+.4f} m/s  vy={v[1]:+.4f} m/s  wz={v[2]:+.4f} rad/s   ",
-                  end="", flush=True)
-            if exiting and v == ZERO and all(axis.accel == 0 for axis in axes):
+                v = ZERO
+            else:
+                if "\x1b" in keys:
+                    exiting = True
+                if exiting or "x" in keys:
+                    expires.clear()
+                else:
+                    for k in keys:
+                        if k in MOVE_KEYS:
+                            expires[k] = now + (KEY_TIMEOUT if k in expires else FIRST_KEY_TIMEOUT)
+                v = motion.step(expires)
+            print(f"\r{status(v)}   ", end="", flush=True)
+            if exiting and motion.stopped():
                 break
             time.sleep(max(0.0, now + PERIOD - time.monotonic()))
+
+
+def window_control(publish):
+    import tkinter as tk
+
+    root = tk.Tk()
+    root.title("底盘组合键控制")
+    motion = Motion(publish)
+    pressed = set()
+    exiting = False
+    tk.Label(root, text=HELP, padx=24, pady=12).pack()
+    tk.Label(root, text="按住多个方向键可组合移动，窗口失焦立即置零").pack()
+    display = tk.Label(root, padx=24, pady=16)
+    display.pack()
+
+    def stop(event=None):
+        pressed.clear()
+        motion.stop()
+
+    def key_down(event):
+        nonlocal exiting
+        key = event.keysym.lower()
+        if key == "space":
+            stop()
+        elif key == "escape":
+            exiting = True
+            pressed.clear()
+        elif key == "x":
+            pressed.clear()
+        elif key in MOVE_KEYS and not exiting:
+            pressed.add(key)
+
+    def key_up(event):
+        pressed.discard(event.keysym.lower())
+
+    def close():
+        nonlocal exiting
+        exiting = True
+        stop()
+
+    root.bind("<KeyPress>", key_down)
+    root.bind("<KeyRelease>", key_up)
+    root.bind("<FocusOut>", stop)
+    root.bind("<Control-c>", lambda event: close())
+    root.protocol("WM_DELETE_WINDOW", close)
+    try:
+        next_tick = time.monotonic()
+        while True:
+            root.update()
+            now = time.monotonic()
+            if now >= next_tick:
+                v = motion.step(pressed)
+                keys = " + ".join(sorted(pressed)).upper() or "无"
+                display.config(text=f"按键  {keys}\n{status(v)}")
+                if exiting and motion.stopped():
+                    break
+                next_tick = now + PERIOD
+            time.sleep(0.01)
+    finally:
+        root.destroy()
 
 
 def interrupt(signum, frame):
@@ -125,14 +212,16 @@ def interrupt(signum, frame):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dry-run", action="store_true", help="只显示速度，不加载 ROS")
+    parser.add_argument("--window", action="store_true", help="用图形窗口准确跟踪组合键的按下和释放")
     args = parser.parse_args()
-    if not sys.stdin.isatty():
+    run = window_control if args.window else control
+    if not args.window and not sys.stdin.isatty():
         parser.error("请在交互式终端运行")
     for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGTSTP):
         signal.signal(sig, interrupt)
     if args.dry_run:
         print("试跑模式，不发布 ROS 指令")
-        control(lambda v: None)
+        run(lambda v: None)
         return
 
     import rclpy
@@ -151,7 +240,7 @@ def main():
 
         print(f"正在控制 {TOPIC}")
         try:
-            control(publish)
+            run(publish)
         finally:
             for _ in range(3):
                 publish(ZERO)

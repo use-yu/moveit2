@@ -4,12 +4,14 @@
 注意不能贴透明胶带，反光，贴在平面上
 
 使用 AprilTag 3 检测 RealSense 彩色画面中的 50 mm tag36h11 标签（ID 0 和 1），发布 /tag36h11_poses。
-依赖 Python 绑定 pupil-apriltags，检测和位姿解算由 AprilTag 3 的 C 库完成。
+同时用 OpenCV ArUco DICT_4X4_50 检测 150 mm 标签（ID 22 和 23），发布 /aruco_poses。
+依赖 pupil-apriltags 和带有 cv2.aruco.ArucoDetector 的 OpenCV。
 python3 tag36h11.py 实时显示，按 Q 或 Esc 退出。
-两种模式均按 ID 分别统计，每发布 10 次有效位姿打印一次当前帧的 AprilTag 解算结果。
+两种模式均按 ID 分别统计，每发布 10 次有效位姿打印一次当前帧的位姿解算结果。
 python3 tag36h11.py --test 固定相机和标签，处理 500 帧并统计位姿稳定性。
 跳过的帧和重复帧不计入 500 帧，实际处理但未识别的帧计为失败。
-标签坐标原点在中心，正视正放的标签时 X 向右、Y 向下、Z 指向标签内部。
+两种标签的坐标原点均在中心，正视正放时 X 向右。AprilTag 的 Y 向下、Z 向内。
+ArUco 与 aruco.py 一致，Y 向上、Z 向外。
 新版 generate_marker.py 按官方方向生成，旧版 OpenCV 生成的 0 号图相对该方向旋转 180°。
 
 0.525428 板面倾角 43.88°
@@ -80,6 +82,7 @@ Z (mm) 均值 843.274，样本标准差 0.634，峰峰值 4.699
 """
 import argparse
 from collections import Counter
+from dataclasses import dataclass
 import json
 from pathlib import Path
 
@@ -89,10 +92,16 @@ from scipy.spatial.transform import Rotation
 
 TAG_IDS = (0, 1)
 TAG_SIZE_MM = 50.0  # 黑白交界处的边长，不含白边
+ARUCO_IDS = (22, 23)
+ARUCO_SIZE_MM = 150.0  # 黑色外框边长，不含白边
+ALL_IDS = TAG_IDS + ARUCO_IDS
+# AprilTag 按库返回的左下角起点排列，ArUco 按左上角起点排列，二者 Y 轴方向相反。
+SQUARE = np.array([[-1, 1, 0], [1, 1, 0], [1, -1, 0], [-1, -1, 0]], dtype=float)
+ARUCO_POINTS = SQUARE * (ARUCO_SIZE_MM / 2000)
 TEST_FRAMES = 500
 WIDTH, HEIGHT, FPS = 1920, 1080, 15
 CALIBRATION = Path(__file__).resolve().parent / "camera/g01_accuracy_calibration.json"
-WINDOW = "RealSense AprilTag 36h11"
+WINDOW = "RealSense AprilTag 36h11 + ArUco 4x4"
 
 
 def calibration(path):
@@ -153,9 +162,51 @@ def select_tag(tags, tag_id):
     return tag, None
 
 
+@dataclass
+class ArucoPose:
+    tag_id: int
+    corners: np.ndarray
+    pose_R: np.ndarray
+    pose_t: np.ndarray
+
+
+def make_aruco_detector():
+    dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
+    params = cv2.aruco.DetectorParameters()
+    params.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
+    params.cornerRefinementMinAccuracy = 0.01
+    return cv2.aruco.ArucoDetector(dictionary, params)
+
+
+def detect_aruco(gray, detector, K):
+    corners, ids, _ = detector.detectMarkers(gray)
+    ids = ids.ravel() if ids is not None else np.array([], dtype=int)
+    results = {}
+    for tag_id in ARUCO_IDS:
+        matches = np.flatnonzero(ids == tag_id)
+        if len(matches) != 1:
+            results[tag_id] = None, "未检测到目标" if not len(matches) else "同帧有多个相同 ID 的标签"
+            continue
+        pixels = corners[matches[0]].reshape(4, 2).astype(np.float64)
+        # 两种检测器共用已去畸变的灰度图。
+        ok, rvec, tvec = cv2.solvePnP(ARUCO_POINTS, pixels, K, None)
+        if not ok or not np.isfinite(rvec).all() or not np.isfinite(tvec).all():
+            results[tag_id] = None, "位姿无效"
+            continue
+        rotation = cv2.Rodrigues(rvec)[0]
+        if np.min((ARUCO_POINTS @ rotation.T + tvec.ravel())[:, 2]) <= 0:
+            results[tag_id] = None, "标签角点深度无效"
+            continue
+        results[tag_id] = ArucoPose(tag_id, pixels, rotation, tvec), None
+    return results
+
+
+def family(tag_id):
+    return "ArUco 4x4" if tag_id in ARUCO_IDS else "tag36h11"
+
+
 def reprojection_rmse(tag, K):
-    # 按 apriltag_pose.c 的角点顺序投影。库返回的 pose_err 是物空间误差。
-    corners = TAG_SIZE_MM / 2000 * np.array([[-1, 1, 0], [1, 1, 0], [1, -1, 0], [-1, -1, 0]])
+    corners = ARUCO_POINTS if tag.tag_id in ARUCO_IDS else SQUARE * (TAG_SIZE_MM / 2000)
     pixels = (corners @ tag.pose_R.T + tag.pose_t.ravel()) @ K.T
     residual = pixels[:, :2] / pixels[:, 2:] - tag.corners
     return np.sqrt(np.mean(np.sum(residual ** 2, axis=1)))
@@ -164,7 +215,7 @@ def reprojection_rmse(tag, K):
 def report(tag_id, samples, failures):
     count = len(samples)
     total = count + sum(failures.values())
-    print(f"tag36h11 ID {tag_id} 有效位姿 {count}/{total}（{count/total:.1%}），失败 {total-count} 帧")
+    print(f"{family(tag_id)} ID {tag_id} 有效位姿 {count}/{total}（{count/total:.1%}），失败 {total-count} 帧")
     for reason, n in failures.items():
         print(f"{reason} {n} 帧")
     if not samples:
@@ -184,12 +235,13 @@ def report(tag_id, samples, failures):
         print(f"{label} RMS {np.sqrt(np.mean(values**2)):.3f}，最大 {values.max():.3f}")
 
 
-def run(pipeline, publisher, detector, K, maps, test):
+def run(pipeline, publisher, aruco_publisher, detector, K, maps, test):
     import rclpy
     from std_msgs.msg import Float64MultiArray, MultiArrayDimension
 
-    samples = {tag_id: [] for tag_id in TAG_IDS}
-    failures = {tag_id: Counter() for tag_id in TAG_IDS}
+    aruco_detector = make_aruco_detector()
+    samples = {tag_id: [] for tag_id in ALL_IDS}
+    failures = {tag_id: Counter() for tag_id in ALL_IDS}
     previous = None
     skipped = 0
     count = 0
@@ -211,8 +263,10 @@ def run(pipeline, publisher, detector, K, maps, test):
         frame = np.asanyarray(color.get_data())
         if maps is not None:
             frame = cv2.remap(frame, *maps, cv2.INTER_LINEAR)
-        results = detect(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), detector, K)
-        poses = []
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        results = detect(gray, detector, K)
+        results.update(detect_aruco(gray, aruco_detector, K))
+        april_poses, aruco_poses = [], []
         for row, (tag_id, (tag, reason)) in enumerate(results.items()):
             if tag is None:
                 if test:
@@ -220,6 +274,8 @@ def run(pipeline, publisher, detector, K, maps, test):
                 continue
             xyz = tag.pose_t.ravel()
             rotation = Rotation.from_matrix(tag.pose_R)
+            is_aruco = tag_id in ARUCO_IDS
+            poses = aruco_poses if is_aruco else april_poses
             poses.extend([*xyz.tolist(), *rotation.as_quat().tolist(), float(tag_id)])
             published[tag_id] += 1
             rotvec = rotation.as_rotvec()
@@ -228,31 +284,34 @@ def run(pipeline, publisher, detector, K, maps, test):
                 rmse = reprojection_rmse(tag, K)
             if log_pose:
                 tilt = np.degrees(np.arccos(np.clip(abs(tag.pose_R[2, 2]), 0, 1)))
-                print(f"标签 {tag.tag_id} AprilTag 原始位姿（相机光学坐标系）XYZ (m) {xyz.round(6).tolist()}，"
+                print(f"标签 {tag.tag_id} {family(tag_id)} 原始位姿（相机光学坐标系）XYZ (m) {xyz.round(6).tolist()}，"
                       f"旋转向量 (rad) {rotvec.round(6).tolist()}，板面倾角 {tilt:.2f}°，"
                       f"重投影 RMSE {rmse:.3f} px", flush=True)
             if test:
                 samples[tag_id].append((xyz * 1000, tag.pose_R, rmse))
             cv2.polylines(frame, [np.rint(tag.corners).astype(np.int32)], True, (0, 255, 0), 2)
-            cv2.drawFrameAxes(frame, K, None, rotvec, xyz, TAG_SIZE_MM / 2000)
-            cv2.putText(frame, f"ID {tag_id} XYZ (mm) {np.round(xyz*1000, 2)}",
+            size_mm = ARUCO_SIZE_MM if is_aruco else TAG_SIZE_MM
+            cv2.drawFrameAxes(frame, K, None, rotvec, xyz, size_mm / 2000)
+            cv2.putText(frame, f"{family(tag_id)} ID {tag_id} XYZ (mm) {np.round(xyz*1000, 2)}",
                         (12, 70 + row * 36), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 0), 2)
-        if poses:
+        for pub, poses in ((publisher, april_poses), (aruco_publisher, aruco_poses)):
+            if not poses:
+                continue
             msg = Float64MultiArray(data=poses)
             msg.layout.dim = [
                 MultiArrayDimension(label="camera_color_optical_frame", size=len(poses) // 8, stride=len(poses)),
                 MultiArrayDimension(label="pose", size=8, stride=8),
             ]
-            publisher.publish(msg)
+            pub.publish(msg)
         if test:
-            valid = " | ".join(f"ID {i}: {len(samples[i])}" for i in TAG_IDS)
+            valid = " | ".join(f"ID {i}: {len(samples[i])}" for i in ALL_IDS)
             cv2.putText(frame, f"Frames {count}/{TEST_FRAMES} | Valid {valid} | Skipped {skipped}",
                         (12, 32), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 0), 2)
         cv2.imshow(WINDOW, frame)
         key = cv2.waitKey(1) & 255
         if test and count == TEST_FRAMES:
             print(f"实际处理 {count} 帧，按彩色帧编号统计跳过 {skipped} 帧（不计入识别失败）")
-            for tag_id in TAG_IDS:
+            for tag_id in ALL_IDS:
                 report(tag_id, samples[tag_id], failures[tag_id])
             break
         if key in (27, ord("q"), ord("Q")):
@@ -262,7 +321,7 @@ def run(pipeline, publisher, detector, K, maps, test):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="AprilTag 3 实时检测与位姿估计")
+    parser = argparse.ArgumentParser(description="AprilTag 3 和 ArUco 4x4 实时检测与位姿估计")
     parser.add_argument("--test", action="store_true", help=f"处理 {TEST_FRAMES} 帧并统计稳定性，跳帧时继续采集")
     parser.add_argument("--camera-info", type=Path, help="用 ROS CameraInfo YAML 覆盖默认 JSON 内参")
     args, ros_args = parser.parse_known_args()
@@ -282,9 +341,10 @@ def main():
     try:
         node = rclpy.create_node("realsense_tag36h11_pose_pub")
         pub = node.create_publisher(Float64MultiArray, "/tag36h11_poses", 10)
+        aruco_pub = node.create_publisher(Float64MultiArray, "/aruco_poses", 10)
         pipeline.start(config)
         try:
-            run(pipeline, pub, detector, K, maps, args.test)
+            run(pipeline, pub, aruco_pub, detector, K, maps, args.test)
         finally:
             pipeline.stop()
     finally:
@@ -300,4 +360,4 @@ if __name__ == "__main__":
     except KeyboardInterrupt:
         raise SystemExit(130)
     except (RuntimeError, ValueError, OSError, ImportError) as error:
-        raise SystemExit(f"AprilTag 识别停止：{error}")
+        raise SystemExit(f"标签识别停止：{error}")

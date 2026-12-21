@@ -9,6 +9,92 @@ from scipy.spatial.transform import Rotation
 import box as b
 
 
+class AlignmentTests(unittest.TestCase):
+    def test_rotation_and_new_base_coordinates(self):
+        for angle in (-0.5, 0., 0.3):
+            yaw = Rotation.from_euler("z", angle)
+            marker = b.make_pose(yaw.apply([.62, -.12, .8]), yaw * Rotation.from_euler("x", 170, degrees=True))
+            np.testing.assert_allclose(b.alignment_offsets(marker), [angle, -.12, .17], atol=1e-12)
+        with self.assertRaises(ValueError):
+            b.alignment_offsets(b.make_pose([.5, 0., .8], Rotation.from_euler("x", 90, degrees=True)))
+
+    def test_aruco_alignment(self):
+        node = Mock(marker_id=0)
+        node.marker_transforms.side_effect = lambda *args: b.BoxNode.marker_transforms(node, *args)
+        node.read_joints.return_value = {b.HEAD_JOINT: 0.}
+        identity = b.make_pose([0, 0, 0], Rotation.identity())
+        node.forward_poses.side_effect = lambda state, links: dict.fromkeys(links, identity)
+        camera = b.pose_matrix(b.make_pose([.1, 0., .2], Rotation.identity()))
+        yaw = Rotation.from_euler("z", -.3)
+        position = yaw.apply([.51, -.12, .8]) - camera[:3, 3]
+        marker = b.make_pose(position, yaw * Rotation.from_euler("z", -np.pi/2))
+        with patch.object(b, "read_marker_poses", return_value={22: identity, 23: marker}) as detect, \
+                patch.object(b, "load_extrinsics", return_value=(camera, 0.)):
+            self.assertTrue(b.BoxNode.align_mobile(node, aruco=True))
+        detect.assert_called_once_with(node, (22, 23), "/aruco_poses")
+        node.select_marker.assert_not_called()
+        calls = node.run_alignment_segment.call_args_list
+        self.assertEqual([c.args[0] for c in calls], ["yaw", "y", "x"])
+        np.testing.assert_allclose([sum(c.args[1])/b.MOBILE_SPEED_RATE_HZ for c in calls], [-.3, -.12, .06])
+
+    def test_aruco_missing_or_vertical_axis(self):
+        node = Mock()
+        with patch.object(b, "read_marker_poses", return_value={}):
+            self.assertFalse(b.BoxNode.align_mobile(node, aruco=True))
+        node.run_alignment_segment.assert_not_called()
+        with self.assertRaises(ValueError):
+            b.alignment_offsets(b.make_pose([.5, 0., .8], Rotation.from_euler("y", np.pi/2)), aruco=True)
+
+    def test_profile_integral_and_limits(self):
+        for distance in (0., .00001, -.009, .02, .23, -.82):
+            v = b.alignment_profile(distance, .03, .50, 1.)
+            self.assertAlmostEqual(sum(v) / b.MOBILE_SPEED_RATE_HZ, distance)
+            self.assertEqual(v, v[::-1])
+            samples = np.array([0., 0., *v, 0., 0.])
+            self.assertLessEqual(max(abs(samples)), .03 + 1e-10)
+            self.assertLessEqual(max(abs(np.diff(samples))) * b.MOBILE_SPEED_RATE_HZ, .50)
+            self.assertLessEqual(max(abs(np.diff(samples, 2))) * b.MOBILE_SPEED_RATE_HZ**2, 1.)
+
+    def test_timed_commands(self):
+        node = Mock(marker_id=1)
+        yaw = Rotation.from_euler("z", .3)
+        marker = b.make_pose(yaw.apply([.51, -.12, .8]), yaw * Rotation.from_euler("x", np.pi))
+        node.detect_box_poses.return_value = ({b.SCENE_FRAME: (marker, None)}, {}, {})
+        node.run_alignment_segment.side_effect = lambda *args: b.BoxNode.run_alignment_segment(node, *args)
+        now = 0.
+        sent = []
+        def wait(dt):
+            nonlocal now
+            now += dt
+            return True
+        node.spin_for.side_effect = wait
+        node.mobile_speed_publisher.publish.side_effect = lambda m: sent.append(
+            (now, np.array([m.angular.z, m.linear.y, m.linear.x])))
+        with patch.object(b, "monotonic", side_effect=lambda: now), patch.object(b.rclpy, "ok", return_value=True):
+            self.assertTrue(b.BoxNode.align_mobile(node))
+        node.detect_box_poses.assert_called_once_with()
+        for index, distance in enumerate([.3, .12, -.06]):
+            start, steer = sent.pop(0)
+            self.assertAlmostEqual(steer[index], np.sign(distance) * .001)
+            self.assertAlmostEqual(sent[0][0] - start, 2.5)
+            total = np.zeros(3)
+            while sent[0][1].any():
+                t, velocity = sent.pop(0)
+                total += velocity * (sent[0][0] - t)
+            sent.pop(0)
+            np.testing.assert_allclose(total, np.eye(3)[index] * distance, atol=1e-10)
+        self.assertFalse(sent)
+
+    def test_cancel_or_lost_vision(self):
+        node = Mock(marker_id=0)
+        marker = b.make_pose([.55, .1, .9], Rotation.from_euler("x", np.pi))
+        for result in (None, ({b.SCENE_FRAME: (marker, None)}, {}, {})):
+            node.detect_box_poses.return_value = result
+            self.assertFalse(b.BoxNode.align_mobile(node, lambda prompt: False))
+        node.mobile_speed_publisher.publish.assert_not_called()
+        node.run_alignment_segment.assert_not_called()
+
+
 class ManualMoveTests(unittest.TestCase):
     def test_direction_units(self):
         for command, expected in (
@@ -123,6 +209,7 @@ class ExecutionLogTests(unittest.TestCase):
 class RecognitionTests(unittest.TestCase):
     def setUp(self):
         self.node = Mock(sim=False, marker_ids=(0, 1))
+        self.node.detect_box_poses.side_effect = lambda: b.BoxNode.detect_box_poses(self.node)
         self.node.move_to_recognition.side_effect = lambda *args: b.BoxNode.move_to_recognition(self.node, *args)
         self.start = {"body_joint1": .08, "body_joint2": .2}
 
@@ -271,6 +358,7 @@ class RetreatTests(unittest.TestCase):
     def setUp(self):
         self.node = Mock()
         self.node.scene_boxes = {}
+        self.node.marker_transforms.side_effect = lambda *args: b.BoxNode.marker_transforms(self.node, *args)
         self.node.select_marker.side_effect = lambda i: b.BoxNode.select_marker(self.node, i)
         self.node.select_marker(0)
         marker = b.make_pose([0.548, 0.002, 1.009], Rotation.from_euler("xyz", [6, -4, 3], degrees=True)
