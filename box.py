@@ -173,7 +173,7 @@ ARMS = (
 )
 GRASP_BASE_FRAMES = {frame: f"{link[0]}_base_link" for _, link, frame, _ in ARMS}
 ARM_JOINTS = tuple(f"{side}_arm_joint{i}" for side in "lr" for i in range(1, 7))
-FIXED_ARM_SEED = dict(zip(ARM_JOINTS, map(math.radians, (
+FIXED_ARM_SEED = dict(zip(ARM_JOINTS, map(math.radians, (  # 输入 6、10、11 共用的双臂 IK 初值（度）
     # 32, -51, -52, -78, -57, -136,
     # -33, 47, 46, 86, 57, -45,
     19, -36, -81, -64, -29, -136,
@@ -2481,12 +2481,14 @@ class BoxNode(Node):
                     return
 
     def plan_forward_box(self, current, ready, moves):
-        # 已在预备位时可直接内收，避免先绕行到另一组 IK 构型。
-        if self.check_pregrasp_endpoint(current, ready, "当前位姿"):
-            lines = self.plan_box_transfers(current, ready, moves)
-            if lines is not None:
-                return None, lines
-        for group, names, target, label in self.pregrasp_candidates(current, ready):
+        # 相同末端位姿可能对应不同关节构型，先按输入 6 的固定初值求解。
+        for group, names, target, label in self.fixed_pregrasp_candidates(current, ready):
+            if (all(abs(current[name] - target[name]) <= 1e-4 for name in names)
+                    and self.check_pregrasp_endpoint(current, ready, "当前位姿")):
+                lines = self.plan_box_transfers(current, ready, moves)
+                if lines is not None:
+                    return None, lines
+                continue
             preparation = self.plan_joint_motion(current, target, group, names)
             if preparation is None or not self.validate_path(preparation, current):
                 continue

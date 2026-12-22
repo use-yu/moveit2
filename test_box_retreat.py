@@ -33,7 +33,8 @@ class ForwardBoxTests(unittest.TestCase):
             current = dict.fromkeys(b.ARM_JOINTS, 0.)
             node.read_joints.return_value = current
             node.check_pregrasp_endpoint.side_effect = [False, True]
-            node.pregrasp_candidates.return_value = [("dual_arm", b.ARM_JOINTS, current, "test")]
+            node.fixed_pregrasp_candidates.side_effect = b.BoxNode.fixed_pregrasp_candidates.__get__(node)
+            node._solve_ik.return_value = current
             def trajectory():
                 tr = b.RobotTrajectory()
                 tr.joint_trajectory.joint_names = list(current)
@@ -47,6 +48,10 @@ class ForwardBoxTests(unittest.TestCase):
             node.execute_trajectory.side_effect = lambda tr, label, start: events.append(label) or True
             node.wait_for_claw.side_effect = lambda value: events.append(value) or True
             b.BoxNode.forward_box(node, command)
+            self.assertEqual([c.args[0] for c in node._solve_ik.call_args_list], ["left_arm", "right_arm"])
+            for call in node._solve_ik.call_args_list:
+                self.assertEqual(call.args[3], b.FIXED_ARM_SEED)
+            node.pregrasp_candidates.assert_not_called()
             labels = [label for label, _ in b.forward_box_targets(command)[1]]
             self.assertEqual(events[1:], [*labels[:2], b.CLAW_CLOSED, *labels[2:4], b.CLAW_OPEN, *labels[4:]])
             self.assertEqual(node.cartesian_candidates.call_count, 6)
@@ -55,10 +60,32 @@ class ForwardBoxTests(unittest.TestCase):
             node.move_mobile_after_placement.assert_not_called()
             node.return_box.assert_not_called()
 
+    def test_forward_body_fallback_at_matching_configuration(self):
+        for command in ("10", "11"):
+            node = Mock()
+            ready, moves = b.forward_box_targets(command)
+            current = dict.fromkeys(b.SHARED_PATH_JOINTS, .1)
+            node.fixed_pregrasp_candidates.side_effect = b.BoxNode.fixed_pregrasp_candidates.__get__(node)
+            node._solve_ik.side_effect = [None, current, current]
+            node.check_pregrasp_endpoint.return_value = True
+            plan = b.BoxNode.plan_forward_box(node, current, ready, moves)
+            self.assertEqual(plan, (None, node.plan_box_transfers.return_value))
+            calls = node._solve_ik.call_args_list
+            self.assertEqual([c.args[0] for c in calls], ["left_arm", "left_body", "right_arm"])
+            self.assertEqual(calls[1].args[3], {**b.FIXED_ARM_SEED, "body_joint1": 0., "body_joint2": 0.})
+            node.plan_joint_motion.assert_not_called()
+            node._solve_ik_candidates_from_seed.assert_not_called()
+
     def test_no_execution_after_plan_failure(self):
         node = Mock()
-        node.plan_forward_box.return_value = None
+        node.read_joints.return_value = dict.fromkeys(b.SHARED_PATH_JOINTS, .1)
+        node.plan_forward_box.side_effect = b.BoxNode.plan_forward_box.__get__(node)
+        node.fixed_pregrasp_candidates.side_effect = b.BoxNode.fixed_pregrasp_candidates.__get__(node)
+        node._solve_ik.return_value = None
         b.BoxNode.forward_box(node, "11")
+        self.assertEqual(node._solve_ik.call_count, 2)
+        node.pregrasp_candidates.assert_not_called()
+        node.plan_box_transfers.assert_not_called()
         node.execute_trajectory.assert_not_called()
         node.wait_for_claw.assert_not_called()
 
@@ -218,7 +245,7 @@ class FixedSeedTests(unittest.TestCase):
         seeds = [c.args[3] for c in calls]
         for seed in seeds[:3]:
             np.testing.assert_allclose(np.rad2deg([seed[n] for n in b.ARM_JOINTS]),
-                                       [32, -51, -52, -78, -57, -136, -33, 47, 46, 86, 57, -45])
+                                       [19, -36, -81, -64, -29, -136, -20, 31, 76, 74, 29, -45])
         for seed, value in zip(seeds, [.15, .15, 0.]):
             self.assertEqual([seed[n] for n in b.TORSO_JOINTS], [value, value])
         self.assertEqual(seeds[3], {**seeds[2], **left, **body})
