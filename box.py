@@ -13,9 +13,9 @@
 仿真（请先启动 MoveIt 仿真环境，--sim 仅替换视觉数据，仍会执行运动）：
   python3 box.py --sim --interactive
 
-菜单：1 头部 45°、腰部和升降归零后识别，5 头部 45°、腰部归零、升降到 0.15 m 后识别。
+菜单：1 头部 0.785 rad、腰部和升降归零后识别，5 头部 0.785 rad、腰部归零、升降到 0.15 m 后识别。
 2 规划并执行抱箱，3 添加桌板，4 按高位松爪高度规划并执行抱箱，0 清除障碍物，q 退出。
-6 用固定 IK 初值抱箱。2、4、6 放箱后双臂张开即结束，不移动底盘或返程。
+6、14 用固定 IK 初值抱箱，分别低位、高位松爪。2、4、6、14 放箱后双臂张开即结束，不移动底盘或返程。
 7 单次底盘相对移动，输入方向和正数（平移默认米，可写 cm，旋转用度），回车直接发送。
 8 以 AprilTag 的 -Y 轴对齐，9 以 /aruco_poses 中 22、23 号 ArUco 的 -X 轴对齐。
 两者均先旋转再横移、前后移动。9 始终订阅实际话题，--sim 也会发布速度。
@@ -101,7 +101,7 @@ HEAD_LINK = "head"
 HEAD_JOINT = "head_joint"
 HEAD_COMMAND_TOPIC = "/camera_motor_control/position"
 HEAD_FEEDBACK_TOPIC = "/driver_report/camera_motor_info"
-RECOGNITION_HEAD_RAD = math.radians(45.0)  # 输入 1 和 5 的头部目标角
+RECOGNITION_HEAD_RAD = 0.785  # 输入 1 和 5 的头部目标角
 HEAD_TOLERANCE_RAD = 0.005
 HEAD_WAIT_SEC = 10.0  # 腰部和升降到位后等待头部反馈的最长时间
 SCENE_FRAME = "moveit_base_link"
@@ -116,6 +116,7 @@ TF_PUBLISH_PERIOD_SEC = 0.1
 # ===== 箱体与二维码配置（长度单位 m，角度单位 °）=====
 # 箱体局部坐标系的 X、Y、Z 尺寸和单侧保护量。
 BOX_SIZE_M = (0.311, 0.592, 0.395)
+BOX_MIN_X_LIMIT_M = 0.5  # 任一原始箱体的最小 X 低于此值时终止本次识别
 PADDING_PER_SIDE_M = (0.08, 0.02, 0.02)
 # RViz 统一不透明度，箱体黄色，所有扩展区域浅灰色。
 BOX_ALPHA = 0.80
@@ -157,7 +158,7 @@ GRASP_OFFSETS = {
     for frame, distances in GRASP_FROM_POS_M.items()
 }
 
-# 输入 2、4、6 后退终点：两 TCP 中点位于基坐标系 (RETREAT_X_M, 0, 较低的抬升后高度)。
+# 输入 2、4、6、14 后退终点：两 TCP 中点位于基坐标系 (RETREAT_X_M, 0, 较低的抬升后高度)。
 RETREAT_X_M = 0.276
 # 各列分别是 TCP 的 +X、+Y、+Z 在 moveit_base_link 下的方向。
 LEVEL_ROTATION = Rotation.from_matrix([[0, 0, 1], [0, -1, 0], [1, 0, 0]])
@@ -174,7 +175,7 @@ ARMS = (
 )
 GRASP_BASE_FRAMES = {frame: f"{link[0]}_base_link" for _, link, frame, _ in ARMS}
 ARM_JOINTS = tuple(f"{side}_arm_joint{i}" for side in "lr" for i in range(1, 7))
-FIXED_ARM_SEED = dict(zip(ARM_JOINTS, map(math.radians, (  # 输入 6、10、11 共用的双臂 IK 初值（度）
+FIXED_ARM_SEED = dict(zip(ARM_JOINTS, map(math.radians, (  # 输入 6、10、11、14 共用的双臂 IK 初值（度）
     # 32, -51, -52, -78, -57, -136,
     # -33, 47, 46, 86, 57, -45,
     19, -36, -81, -64, -29, -136,
@@ -247,8 +248,8 @@ ALIGN_STEER_SPEED = 0.001   # 每段运动前发送一次转轮预指令（平�
 ALIGN_STEER_WAIT_SEC = 2.5  # 预指令发出后等待车轮转向的时间（s）
 
 # 较低 TCP 的松爪目标高度，松爪后的动作固定。
-RELEASE_Z_M = 1.104 - 0.379       # 输入 2
-HIGH_RELEASE_Z_M = 1.104 - 0.084  # 输入 4
+RELEASE_Z_M = 1.104 - 0.379       # 输入 2、6
+HIGH_RELEASE_Z_M = 1.104 - 0.084  # 输入 4、14
 POST_RELEASE_LOWER_M = 0.037
 SPREAD_M = 0.08
 
@@ -837,6 +838,12 @@ def marker_and_box_poses(transform, rotation_in_tag, center_in_tag):
     return make_pose(tag_xyz, tag_rotation), make_pose(center, tag_rotation * rotation_in_tag)
 
 
+def box_min_x(pose):
+    """原始箱体三个局部半轴在基坐标系 X 轴上的投影长度之和即为 X 半宽。"""
+    half_width = np.abs(pose_rotation(pose).as_matrix()[0]) @ np.asarray(BOX_SIZE_M) / 2
+    return pose.position.x - half_width
+
+
 def box_collision_object(object_id, pose):
     collision = CollisionObject(id=object_id, operation=CollisionObject.ADD)
     collision.header.frame_id = SCENE_FRAME
@@ -1096,20 +1103,32 @@ class BoxNode(Node):
         if result is None:
             return None
         marker_id, transforms, current, base_from_camera = result
+        scene_poses = {}
+        too_close = False
+        for tag_id, transform in transforms.items():
+            pair = marker_and_box_poses(transform, *box_transform_in_tag(tag_id))
+            scene_poses[tag_id] = pair
+            min_x = box_min_x(pair[1])
+            print(f"[{SCENE_FRAME}] 标签 {tag_id} 原始箱体最小 X = {min_x:.6f} m（不含保护层）")
+            if min_x < BOX_MIN_X_LIMIT_M:
+                self.get_logger().error(
+                    f"标签 {tag_id} 箱体最小 X={min_x:.6f} m，小于 {BOX_MIN_X_LIMIT_M:g} m，"
+                    "本次所有箱体均不添加，停止识别")
+                too_close = True
+        if too_close:
+            return None
+
         self.select_marker(marker_id)
         camera_from_marker = pose_matrix(camera_markers[marker_id])
         scene_from_marker = transforms[marker_id]
-        other_boxes = {}
-        for i, transform in transforms.items():
-            if i != marker_id:
-                other_boxes[i] = marker_and_box_poses(transform, *box_transform_in_tag(i))[1]
+        other_boxes = {i: pair[1] for i, pair in scene_poses.items() if i != marker_id}
         arm_poses = {}
         grasp_boxes = {}
         for grasp_frame, base_frame in GRASP_BASE_FRAMES.items():
             base_from_marker = base_from_camera[base_frame] @ camera_from_marker
             arm_poses[base_frame] = self.marker_and_box(base_from_marker)
             grasp_boxes[grasp_frame] = self.marker_and_box(pose_matrix(current[base_frame]) @ base_from_marker)[1]
-        poses = {SCENE_FRAME: self.marker_and_box(scene_from_marker), **arm_poses}
+        poses = {SCENE_FRAME: scene_poses[marker_id], **arm_poses}
         for frame in TARGET_FRAMES[1:]:
             poses[frame] = self.marker_and_box(np.linalg.solve(pose_matrix(current[frame]), scene_from_marker))
         return poses, grasp_boxes, other_boxes
@@ -1163,8 +1182,8 @@ class BoxNode(Node):
             return
         return self.box_poses(detections, joints)
 
-    def wait_for_head(self, target):
-        """腰部、升降到位后只接收新的头部电机反馈。"""
+    def read_head_position(self, target=None):
+        """读取新的电机反馈，指定目标时等待实测角度进入容差范围。"""
         from pkg_msg_define.msg import MotorRuntimeInfo
 
         position = None
@@ -1176,14 +1195,18 @@ class BoxNode(Node):
         subscription = self.create_subscription(
             MotorRuntimeInfo, HEAD_FEEDBACK_TOPIC, on_head, qos_profile_sensor_data)
         try:
-            deadline = monotonic() + HEAD_WAIT_SEC
+            deadline = monotonic() + (TIMEOUT_SEC if target is None else HEAD_WAIT_SEC)
             while rclpy.ok() and (remaining := deadline - monotonic()) > 0:
                 rclpy.spin_once(self, timeout_sec=remaining)
-                if position is not None and isfinite(position) and abs(position - target) <= HEAD_TOLERANCE_RAD:
-                    self.get_logger().info(f"头部已到位，实测 {position:.6f} rad")
-                    return True
-            self.get_logger().error(f"头部未到位，目标 {target:.6f} rad，最后反馈 {position}，停止识别")
-            return False
+                if position is None or not isfinite(position):
+                    continue
+                if target is None or abs(position - target) <= HEAD_TOLERANCE_RAD:
+                    return position
+            if target is None:
+                self.get_logger().error("未收到有效头部位置反馈，不发送头部指令，停止识别")
+            else:
+                self.get_logger().error(f"头部未到位，目标 {target:.3f} rad，最后反馈 {position}，停止识别")
+            return None
         finally:
             self.destroy_subscription(subscription)
 
@@ -1194,16 +1217,25 @@ class BoxNode(Node):
 
         if head_target is not None and not self.sim:
             if confirm is not None and not confirm(
-                    f"按回车将头部转至 {math.degrees(head_target):g}°、腰部归零、升降至 {lift_m:g} m，输入 q 取消："):
+                    f"按回车检查并调整头部至 {head_target:.3f} rad、腰部归零、升降至 {lift_m:g} m，输入 q 取消："):
                 return
             confirm = None  # 已一起确认头部和躯干运动
-            self.head_publisher.publish(Float32(data=head_target))
-            self.get_logger().info(f"已向 {HEAD_COMMAND_TOPIC} 发送头部目标 {head_target:.6f} rad")
+            position = self.read_head_position()
+            if position is None:
+                return
+            if abs(position - head_target) <= HEAD_TOLERANCE_RAD:
+                self.get_logger().info(f"头部已到位，实测 {position:.6f} rad，跳过发送")
+            else:
+                self.head_publisher.publish(Float32(data=head_target))
+                self.get_logger().info(f"已向 {HEAD_COMMAND_TOPIC} 发送头部目标 {head_target:.3f} rad")
 
         if not self.move_to_recognition(lift_m, confirm):
             return
-        if head_target is not None and not self.sim and not self.wait_for_head(head_target):
-            return
+        if head_target is not None and not self.sim:
+            position = self.read_head_position(head_target)
+            if position is None:
+                return
+            self.get_logger().info(f"识别前确认头部到位，实测 {position:.6f} rad")
 
         result = self.detect_box_poses()
         if result is None:
@@ -2812,7 +2844,7 @@ def main():
     confirm_motion = confirm if options.interactive else None
     try:
         while rclpy.ok():
-            print("输入 1 头部 45°、腰部和升降归零后识别，2 规划抱箱，3 添加桌板，4 规划抱箱（高位松爪），5 头部 45°、腰部归零、升降至 0.15 m 后识别，6 固定初值规划并执行抱箱，7 底盘相对移动，8 AprilTag 对齐底盘，9 ArUco 对齐底盘，10/11 向前搬箱（起始高度 0.983/0.688 m），12 添加双层侧板，13 添加单层侧板，0 清除，q 退出：", end="", flush=True)
+            print("输入 1 头部 0.785 rad、腰部和升降归零后识别，2 规划抱箱，3 添加桌板，4 规划抱箱（高位松爪），5 头部 0.785 rad、腰部归零、升降至 0.15 m 后识别，6 固定初值抱箱（低位松爪），7 底盘相对移动，8 AprilTag 对齐底盘，9 ArUco 对齐底盘，10/11 向前搬箱（起始高度 0.983/0.688 m），12 添加双层侧板，13 添加单层侧板，14 固定初值抱箱（高位松爪），0 清除，q 退出：", end="", flush=True)
             command = read_command()
             if command in RECOGNITION_LIFT_M:
                 node.add_box(RECOGNITION_LIFT_M[command], confirm_motion,
@@ -2839,6 +2871,8 @@ def main():
                 node.forward_box(command, confirm_motion)
             elif command in PANEL_COMMANDS:
                 node.add_forward_panels(PANEL_COMMANDS[command])
+            elif command == "14":
+                node.pick_box(confirm_motion, release_z_m=HIGH_RELEASE_Z_M, fixed_seed=True)
             elif command == "0":
                 node.clear_scene()
             elif command == "q":

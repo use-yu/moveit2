@@ -167,13 +167,15 @@ class ForwardBoxTests(unittest.TestCase):
         from io import StringIO
         pick = b.BoxNode.pick_box
         with patch.object(b, "BoxNode") as cls, patch.object(b, "rclpy"), patch("builtins.print"), \
-                patch("sys.argv", ["box.py"]), patch("sys.stdin", StringIO("2\n3\n4\n6\n10\n11\nq\n")):
+                patch("sys.argv", ["box.py"]), patch("sys.stdin", StringIO("2\n3\n4\n6\n10\n11\n14\nq\n")):
             node = cls.return_value
             node.pick_box.side_effect = pick.__get__(node)
             b.main()
-        self.assertEqual(node._pick_box.call_count, 3)
+        self.assertEqual([c.args[1] for c in node._pick_box.call_args_list],
+                         [b.RELEASE_Z_M, b.HIGH_RELEASE_Z_M, b.RELEASE_Z_M, b.HIGH_RELEASE_Z_M])
         node.add_table.assert_called_once_with()
-        self.assertTrue(node.pick_box.call_args_list[-1].kwargs["fixed_seed"])
+        self.assertEqual([c.kwargs.get("fixed_seed", False) for c in node.pick_box.call_args_list],
+                         [False, False, True, True])
         node.move_mobile_after_placement.assert_not_called()
         node.return_box.assert_not_called()
         self.assertEqual([c.args[0] for c in node.forward_box.call_args_list], ["10", "11"])
@@ -403,29 +405,33 @@ class RecognitionTests(unittest.TestCase):
             with self.subTest(command=command), patch.object(b, "read_marker_poses", return_value={}) as detect:
                 node = self.node
                 node.reset_mock()
+                node.read_head_position.side_effect = [0.1, 0.785]
                 target = {"body_joint1": lift, "body_joint2": 0.}
                 node.read_joints.side_effect = [self.start, target]
                 def sample(*args):
                     node.execute_trajectory.assert_called_once()
-                    node.wait_for_head.assert_called_once_with(np.pi / 4)
+                    node.read_head_position.assert_called_with(0.785)
                     self.assertEqual(node.read_joints.call_count, 2)
                     return {}
                 detect.side_effect = sample
                 b.BoxNode.add_box(node, b.RECOGNITION_LIFT_M[command], head_target=b.RECOGNITION_HEAD_RAD)
-                node.head_publisher.publish.assert_called_once_with(b.Float32(data=np.pi / 4))
+                node.head_publisher.publish.assert_called_once_with(b.Float32(data=0.785))
                 node.plan_joint_motion.assert_called_once_with(self.start, target, "body", b.TORSO_JOINTS)
                 node.validate_path.assert_called_once()
                 detect.assert_called_once()
 
     def test_head_command_before_body_and_feedback_before_detection(self):
         node = self.node
-        target = np.pi / 4
+        target = 0.785
         node.read_joints.side_effect = [self.start, {"body_joint1": 0., "body_joint2": 0.}]
-        node.wait_for_head.side_effect = lambda angle: b.BoxNode.wait_for_head(node, angle)
-        feedback = iter([0.1, target])
+        node.read_head_position.side_effect = b.BoxNode.read_head_position.__get__(node)
+        feedback = iter([0.1, 0.4, target])
 
         def tick(node, timeout_sec):
-            node.execute_trajectory.assert_called_once()
+            if node.create_subscription.call_count == 1:
+                node.head_publisher.publish.assert_not_called()
+            else:
+                node.execute_trajectory.assert_called_once()
             node.detect_box_poses.assert_not_called()
             args = node.create_subscription.call_args.args
             self.assertEqual(args[1], "/driver_report/camera_motor_info")
@@ -441,9 +447,28 @@ class RecognitionTests(unittest.TestCase):
                 patch.object(b, "read_marker_poses", return_value={}) as detect:
             b.BoxNode.add_box(node, confirm=confirm, head_target=b.RECOGNITION_HEAD_RAD)
         confirm.assert_called_once()
-        self.assertEqual(spin.call_count, 2)
-        node.destroy_subscription.assert_called_once()
+        self.assertEqual(spin.call_count, 3)
+        self.assertEqual(node.destroy_subscription.call_count, 2)
         detect.assert_called_once()
+
+    def test_head_already_in_position_still_rechecks_before_detection(self):
+        for lift in (0., .15):
+            node = Mock(sim=False)
+            node.read_head_position.side_effect = [0.785398, 0.785]
+            node.detect_box_poses.return_value = None
+            b.BoxNode.add_box(node, lift, head_target=b.RECOGNITION_HEAD_RAD)
+            node.head_publisher.publish.assert_not_called()
+            node.move_to_recognition.assert_called_once_with(lift, None)
+            self.assertEqual([c.args for c in node.read_head_position.call_args_list], [(), (0.785,)])
+            node.detect_box_poses.assert_called_once()
+
+    def test_missing_initial_head_feedback(self):
+        node = self.node
+        node.read_head_position.return_value = None
+        b.BoxNode.add_box(node, head_target=b.RECOGNITION_HEAD_RAD)
+        node.head_publisher.publish.assert_not_called()
+        node.move_to_recognition.assert_not_called()
+        node.detect_box_poses.assert_not_called()
 
     def test_head_cancel_and_timeout_skip_detection(self):
         node = self.node
@@ -451,10 +476,13 @@ class RecognitionTests(unittest.TestCase):
         node.head_publisher.publish.assert_not_called()
         node.move_to_recognition.assert_not_called()
         node.read_joints.return_value = {"body_joint1": 0., "body_joint2": 0.}
-        node.wait_for_head.side_effect = lambda angle: b.BoxNode.wait_for_head(node, angle)
-        with patch.object(b.rclpy, "ok", return_value=True), patch.object(b, "HEAD_WAIT_SEC", 0.):
+        node.read_head_position.side_effect = b.BoxNode.read_head_position.__get__(node)
+        def initial_feedback(node, timeout_sec):
+            node.create_subscription.call_args.args[2](SimpleNamespace(position=0.1))
+        with patch.object(b.rclpy, "ok", return_value=True), patch.object(b, "HEAD_WAIT_SEC", 0.), \
+                patch.object(b.rclpy, "spin_once", side_effect=initial_feedback):
             b.BoxNode.add_box(node, head_target=b.RECOGNITION_HEAD_RAD)
-        node.wait_for_head.assert_called_once()
+        node.read_head_position.assert_called_with(0.785)
         node.detect_box_poses.assert_not_called()
 
     def test_already_at_target(self):
@@ -581,18 +609,42 @@ class RetreatTests(unittest.TestCase):
                        for _, _, frame, _ in b.ARMS}
         self.path = b.RigidRetreat(self.starts)
 
-    def test_highest_marker_and_scene_obstacles(self):
+    def test_box_min_x_matches_unpadded_corners(self):
+        from itertools import product
+        corners = np.array(list(product((-1, 1), repeat=3))) * np.array(b.BOX_SIZE_M) / 2
+        for rotation in (Rotation.identity(), b.LEVEL_ROTATION, Rotation.from_euler("xyz", [.31, -.5, .7])):
+            pose = b.make_pose([.65, .12, 1.1], rotation)
+            self.assertAlmostEqual(b.box_min_x(pose), .65 + rotation.apply(corners)[:, 0].min())
+
+    @patch("builtins.print")
+    def test_near_box_rejects_whole_detection(self, output):
+        for distances in ((.499, .6), (.6, .499)):
+            node = Mock()
+            node.marker_transforms.return_value = (1, {0: np.eye(4), 1: np.eye(4)}, {}, {})
+            node.detect_box_poses.side_effect = lambda: b.BoxNode.box_poses(node, {}, {})
+            with patch.object(b, "box_min_x", side_effect=distances):
+                b.BoxNode.add_box(node)
+            node.get_logger().error.assert_called_once()
+            node.select_marker.assert_not_called()
+            node.apply_box.assert_not_called()
+            node.apply_scene.assert_not_called()
+        self.assertEqual(output.call_count, 4)
+
+    @patch("builtins.print")
+    def test_highest_marker_and_scene_obstacles(self, output):
         node = self.node
         identity = b.make_pose([0, 0, 0], Rotation.identity())
         node.forward_poses.side_effect = lambda state, links: dict.fromkeys(links, identity)
         node.marker_and_box.side_effect = lambda matrix: b.BoxNode.marker_and_box(node, matrix)
         # 相机深度越小，基坐标系下越高。
-        camera = b.pose_matrix(b.make_pose([0, 0, 2], Rotation.from_euler("x", np.pi)))
+        camera = b.pose_matrix(b.make_pose([1., 0, 2], Rotation.from_euler("x", np.pi)))
         detections = {i: b.make_pose([0, 0, z], Rotation.identity()) for i, z in enumerate((1.5, .8))}
         with patch.object(b, "load_extrinsics", return_value=(camera, 0.)), \
                 patch.dict(b.MARKER_CALIBRATIONS[0], MARKER_FROM_POS_M=np.array(b.BOX_SIZE_M) / 2):
             poses, grasps, others = b.BoxNode.box_poses(node, detections, {b.HEAD_JOINT: 0.})
         self.assertEqual(node.marker_id, 1)
+        for tag_id, box in ((0, others[0]), (1, poses[b.SCENE_FRAME][1])):
+            output.assert_any_call(f"[{b.SCENE_FRAME}] 标签 {tag_id} 原始箱体最小 X = {b.box_min_x(box):.6f} m（不含保护层）")
         self.assertAlmostEqual(poses[b.SCENE_FRAME][0].position.z, 1.2)
         self.assertAlmostEqual(others[0].position.z, .5)
         node.apply_scene.side_effect = lambda *args: b.BoxNode.apply_scene(node, *args)
