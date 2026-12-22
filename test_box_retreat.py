@@ -9,6 +9,46 @@ from scipy.spatial.transform import Rotation
 import box as b
 
 
+class MenuBatchTests(unittest.TestCase):
+    def run_menu(self, lines, node):
+        from io import StringIO
+        with patch.object(b, "BoxNode", return_value=node), patch.object(b, "rclpy"), \
+                patch("builtins.print"), patch("sys.argv", ["box.py"]), \
+                patch("sys.stdin", StringIO(lines + "\nq\n")):
+            b.main()
+        return [call[0] for call in node.method_calls if call[0] != "destroy_node"]
+
+    def test_range_and_list_order(self):
+        node = Mock()
+        calls = self.run_menu("1-4\n8,5 ,3, 1 ,", node)
+        self.assertEqual(calls, ["add_box", "pick_box", "add_table", "pick_box",
+                                 "align_mobile", "add_box", "add_table", "add_box"])
+        self.assertEqual([call.args[0] for call in node.add_box.call_args_list], [0., .15, 0.])
+        self.assertEqual(node.pick_box.call_args.kwargs["release_z_m"], b.HIGH_RELEASE_Z_M)
+
+    def test_mixed_ranges_and_repeats(self):
+        self.assertEqual(b.parse_menu_commands("0，10 - 12, 12,14"), ["0", "10", "11", "12", "12", "14"])
+
+    def test_current_arm_menu(self):
+        node = Mock()
+        self.assertEqual(self.run_menu("15-16", node), ["forward_box", "forward_box"])
+        self.assertEqual([c.args[0] for c in node.forward_box.call_args_list], ["15", "16"])
+
+    def test_invalid_batch_runs_nothing(self):
+        self.assertEqual(self.run_menu("1,17\n3,4-2\n8,,1\n0,q", Mock()), [])
+
+    def test_failure_cancels_only_current_batch(self):
+        node = Mock()
+        node.align_mobile.return_value = False
+        self.assertEqual(self.run_menu("8,5,3,1\n12", node), ["align_mobile", "add_forward_panels"])
+
+    def test_manual_move_reads_separate_line(self):
+        node = Mock()
+        self.assertEqual(self.run_menu("7,3\n前 10cm", node), ["manual_move", "add_table"])
+        node.manual_move.assert_called_once_with("前 10cm")
+        self.assertEqual(self.run_menu("7,3\nq", Mock()), [])
+
+
 class ForwardBoxTests(unittest.TestCase):
     def test_absolute_targets_and_height_adjustment(self):
         for command, start, height in (("10", .983, 1.105), ("11", .688, 1.398)):
@@ -160,6 +200,25 @@ class ForwardBoxTests(unittest.TestCase):
                 self.assertTrue(call.kwargs["synchronized"])
             node.move_mobile_after_placement.assert_not_called()
             node.return_box.assert_not_called()
+
+    def test_current_arm_seed_and_matching_preset(self):
+        for command, preset in (("15", "10"), ("16", "11")):
+            with self.subTest(command=command):
+                ready, moves = b.forward_box_targets(command)
+                self.assertEqual((ready, moves), b.forward_box_targets(preset))
+                node = Mock()
+                current = {name: (i + 1) * .03 for i, name in enumerate(b.SHARED_PATH_JOINTS)}
+                node.fixed_pregrasp_candidates.side_effect = b.BoxNode.fixed_pregrasp_candidates.__get__(node)
+                # 纯臂右侧求解失败，继续检查联动模式左右臂的初值。
+                node._solve_ik.side_effect = [current, None, current, current]
+                node.check_pregrasp_endpoint.return_value = True
+                result = b.BoxNode.plan_forward_box(node, command, current, ready, moves)
+                self.assertEqual(result, (None, node.plan_box_transfers.return_value))
+                self.assertEqual(list(node.apply_scene.call_args_list[0].args), b.forward_side_panels(preset))
+                seeds = [call.args[3] for call in node._solve_ik.call_args_list]
+                zero_torso = {**current, **dict.fromkeys(b.TORSO_JOINTS, 0.)}
+                self.assertEqual(seeds, [current, current, zero_torso, current])
+                self.assertEqual(current[b.TORSO_JOINTS[0]], .03)
 
     def test_forward_body_fallback_at_matching_configuration(self):
         for command in ("10", "11"):

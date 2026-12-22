@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """根据标签定位箱体，发布抓取 TF，并通过 MoveIt 规划和执行双臂抱箱动作。
 
+桌子：
+3,5,6,1,14,15,16,1
+
 启动前先运行 MoveIt，并在当前终端加载 ROS 2 和工作空间环境：
   source /opt/ros/humble/setup.bash
   source /home/ws_moveit/install/setup.bash
@@ -20,6 +23,7 @@
 8 以 AprilTag 的 -Y 轴对齐，9 以 /aruco_poses 中 22、23 号 ArUco 的 -X 轴对齐。
 两者均先旋转再横移、前后移动。9 始终订阅实际话题，--sim 也会发布速度。
 10、11 按基坐标系固定点向前搬箱，起始高度分别为 0.983 m 和 0.688 m，无需视觉识别。
+15、16 分别沿用 10、11 的动作，以当前双臂关节角作为预备位逆解初值。
 12、13 只添加输入 10、11 对应的双层、单层侧板。切换时替换原侧板，输入 0 清除所有障碍物。
 --interactive 会在识别位运动、抱箱、底盘移动和返程动作前等待回车确认。
 
@@ -115,7 +119,7 @@ TF_PUBLISH_PERIOD_SEC = 0.1
 # ===== 箱体与二维码配置（长度单位 m，角度单位 °）=====
 # 箱体局部坐标系的 X、Y、Z 尺寸和单侧保护量。
 BOX_SIZE_M = (0.311, 0.592, 0.395)
-BOX_MIN_X_LIMIT_M = 0.5  # 任一原始箱体的最小 X 低于此值时终止本次识别
+BOX_MIN_X_LIMIT_M = 0.5  # 任一原始箱体的最小 X 低于此值时终止轴的旋转（度）本次识别
 PADDING_PER_SIDE_M = (0.08, 0.02, 0.02)
 # RViz 统一不透明度，箱体黄色，所有扩展区域浅灰色。
 BOX_ALPHA = 0.80
@@ -193,7 +197,7 @@ PLAN_FRAME = "r_base_link"
 PLANNER_ID = "RRTConnect"
 PLAN_TIME_SEC = 10.0
 #ik
-IK_TIMEOUT_SEC = 0.100  # 所有 /compute_ik 请求的单次逆解超时（秒）
+IK_TIMEOUT_SEC = 0.05  # 所有 /compute_ik 请求的单次逆解超时（秒）
 SVC_COMPUTE_IK = "compute_ik"
 SVC_CARTESIAN_PATH = "compute_cartesian_path"
 ARM_SPEED_SCALE = 0.7  # 抱箱和返程共用，后退速度和加速度上限均按此比例缩放
@@ -256,17 +260,18 @@ HIGH_RELEASE_Z_M = 1.033  # 输入 4、14 高位松爪高度（m）
 POST_RELEASE_LOWER_M = 0.050  # 松爪后双臂再下降 5 cm
 SPREAD_M = 0.08
 
-# 输入 10、11 共用此参数，调整后两种模式的抬升终点和放箱高度同步增减。
+# 所有向前搬箱指令共用此参数，调整后两种模式的抬升终点和放箱高度同步增减。
 FORWARD_HEIGHT_M = 0.747  # m
+CURRENT_ARM_PRESETS = {"15": "10", "16": "11"}  # 沿用对应动作，仅切换双臂 IK 初值
 FORWARD_Z_PRESETS = {  # 起始 Z、参数为 0.747 m 时的抬升终点 Z（m）
     "10": (0.983, 1.105),
     "11": (0.688, 1.398),
 }
-FORWARD_START_X_M = RETREAT_X_M  # 输入 10、11 的预备位及左右侧板与放箱位置一致
+FORWARD_START_X_M = RETREAT_X_M  # 向前搬箱的预备位及左右侧板与放箱位置一致
 FORWARD_END_X_M = 0.766
 FORWARD_OPEN_Y_M = 0.346  # 左臂取正，右臂取负
 FORWARD_CLOSE_M = 0.080   # 每臂内收、外张距离
-FORWARD_PRELIFT_M = 0.050  # 输入 10、11 内收后先抬高 5 cm 再合爪
+FORWARD_PRELIFT_M = 0.050  # 向前搬箱内收后先抬高 5 cm 再合爪
 FORWARD_DROP_M = 0.050
 FORWARD_STACK_BOTTOM_Z_M = 0.429  # 第一层箱底高度（m），不随松爪高度调整
 FORWARD_PANEL_THICKNESS_M = 0.040  # 预备位规划时模拟左右箱壁的板厚（m）
@@ -439,7 +444,7 @@ def point_time_ns(point):
 
 def forward_box_targets(command):
     """返回预备位和各段绝对 TCP 目标，重规划时仍以基坐标系固定点为准。"""
-    start_z, nominal_z = FORWARD_Z_PRESETS[command]
+    start_z, nominal_z = FORWARD_Z_PRESETS[CURRENT_ARM_PRESETS.get(command, command)]
     release_z = nominal_z + (FORWARD_HEIGHT_M - 0.747)
     prelift_z = start_z + FORWARD_PRELIFT_M
     if not isfinite(release_z):
@@ -887,7 +892,7 @@ def forward_side_panels(command):
     """按输入 2 放置第一层时的箱底高度，在取箱位置生成左右侧板。"""
     # 调平后箱体局部 X、Y、Z 分别对应基座的高度、宽度、进深。
     box_height, width, depth = BOX_SIZE_M
-    height = box_height * FORWARD_STACK_LAYERS[command]
+    height = box_height * FORWARD_STACK_LAYERS[CURRENT_ARM_PRESETS.get(command, command)]
     panels = []
     for name, sign in (("left", 1), ("right", -1)):
         panel = CollisionObject(id=f"forward_box_side_{name}", operation=CollisionObject.ADD)
@@ -1300,6 +1305,7 @@ class BoxNode(Node):
                     f"未检测到分区显示订阅，请在 RViz 添加 MarkerArray，话题选择 {BOX_MARKER_TOPIC}。")
             print(f"{GREEN}已更新 {len(self.scene_boxes)} 个箱体障碍物，抓取标签 {self.marker_id}，发布 TF {SCENE_FRAME} → "
                   f"{', '.join(self.frame_poses)}{RESET}")
+            return True
 
     def apply_box(self, marker_pose, box_pose, grasp_boxes, other_boxes):
         # 目标箱和其余识别箱分别保留 ID，接近时按 ID 批量移除。
@@ -2021,18 +2027,21 @@ class BoxNode(Node):
 
     def fixed_pregrasp_candidates(self, current, pregrasp, arm_seed, *, ik_timeout=IK_TIMEOUT_SEC):
         """每种模式只求一次，纯臂保持实测躯干，联动从零位开始求解。"""
+        seed_label = "当前双臂初值" if arm_seed is None else "固定初值"
         (left_group, left_link, left_frame, _), (right_group, right_link, right_frame, _) = ARMS
         for group, lead, names in (
             ("dual_arm", left_group, ARM_JOINTS),
             ("dual_arm_body", "left_body", SHARED_PATH_JOINTS),
         ):
-            seed = {**current, **arm_seed}
+            seed = current.copy()
+            if arm_seed is not None:
+                seed.update(arm_seed)
             if lead == "left_body":
                 seed.update(dict.fromkeys(TORSO_JOINTS, 0.0))
             left = self._solve_ik(lead, left_link, pregrasp[left_frame], seed,
                                   timeout=ik_timeout, plan_frame=SCENE_FRAME)
             if left is None or not all(name in left for name in names[:-6]):
-                self.get_logger().warning(f"{group} 固定初值左臂 IK 失败")
+                self.get_logger().warning(f"{group} {seed_label}左臂 IK 失败")
                 continue
             target = {name: left[name] for name in names[:-6]}
             # 右臂沿用指定初值，联动时跟随左臂求出的腰部和升降。
@@ -2040,10 +2049,10 @@ class BoxNode(Node):
             right = self._solve_ik(right_group, right_link, pregrasp[right_frame], right_seed,
                                    timeout=ik_timeout, plan_frame=SCENE_FRAME)
             if right is None or not all(name in right for name in ARM_JOINTS[6:]):
-                self.get_logger().warning(f"{group} 固定初值右臂 IK 失败")
+                self.get_logger().warning(f"{group} {seed_label}右臂 IK 失败")
                 continue
             target.update({name: right[name] for name in ARM_JOINTS[6:]})
-            yield group, names, target, f"{group} 固定初值"
+            yield group, names, target, f"{group} {seed_label}"
 
     def pregrasp_candidates(self, current, pregrasp):
         if self.fixed_seed:
@@ -2419,7 +2428,7 @@ class BoxNode(Node):
                     label = {"success": "执行成功", "finished": "执行结束", "failed": "失败或取消"}[state]
                     text = f"底盘移动{label}，耗时 {monotonic() - started:.2f} s"
                     (log.error if state == "failed" else log.info)(text)
-                    return
+                    return state != "failed"
                 if state is None:
                     log.warning("未识别回执状态，继续等待明确结束消息")
             log.warning("未确认底盘移动结束，停止等待。未发送停车指令，请核实底盘状态")
@@ -2562,7 +2571,8 @@ class BoxNode(Node):
             return None
         panels = forward_side_panels(command)
         removals = [CollisionObject(id=p.id, operation=CollisionObject.REMOVE) for p in panels]
-        candidates = iter(self.fixed_pregrasp_candidates(current, ready, FORWARD_ARM_SEED))
+        arm_seed = None if command in CURRENT_ARM_PRESETS else FORWARD_ARM_SEED
+        candidates = iter(self.fixed_pregrasp_candidates(current, ready, arm_seed))
         # 候选生成器按需调用 IK。每次尝试下一构型前先恢复侧板。
         while True:
             try:
@@ -2645,6 +2655,7 @@ class BoxNode(Node):
                 return
             stages = stages[1:]
         log.info("向前搬箱完成，双臂已张开")
+        return True
 
     def pick_box(self, confirm=None, release_z_m=RELEASE_Z_M, *, fixed_seed=False, return_after=False):
         # 整条抱箱路径按同一构型模式预规划。
@@ -2652,7 +2663,7 @@ class BoxNode(Node):
         try:
             stages = self._pick_box(confirm, release_z_m)
             if stages is None or not return_after:
-                return
+                return stages is not None
             if confirm is not None and not confirm(f"按回车移动底盘 {MOBILE_SPEED_DURATION_SEC:g} 秒，输入 q 退出："):
                 return
             if self.move_mobile_after_placement():
@@ -2753,6 +2764,7 @@ class BoxNode(Node):
             height = panels[0].primitives[0].dimensions[2]
             self.get_logger().info(f"已添加输入 {command} 的左右取箱侧板，"
                                    f"{FORWARD_STACK_LAYERS[command]} 层，高 {height:.3f} m")
+            return True
 
     def add_table(self):
         if not self.scene_client.wait_for_service(timeout_sec=TIMEOUT_SEC):
@@ -2769,6 +2781,7 @@ class BoxNode(Node):
         if self.apply_scene(table):
             print(f"{GREEN}已添加桌板 [{SCENE_FRAME}] X={TABLE_NEAR_X_M:.2f}～{TABLE_NEAR_X_M + depth:.2f} m，"
                   f"Y=±{width / 2:.2f} m，上表面 Z={TABLE_TOP_Z_M:.2f} m，厚度 {thickness:.2f} m{RESET}")
+            return True
 
     def clear_scene(self):
         if not self.scene_client.wait_for_service(timeout_sec=TIMEOUT_SEC):
@@ -2782,6 +2795,7 @@ class BoxNode(Node):
             self.box_collision = None
             self.grasp_boxes.clear()
             print(f"{GREEN}已清除世界碰撞物体，停止发布箱体相关 TF {frames}{RESET}")
+            return True
 
     def apply_scene(self, *collisions):
         scene = PlanningScene(is_diff=True)
@@ -2818,6 +2832,22 @@ class BoxNode(Node):
             self.box_marker_pub.publish(update)
             return True
         return False
+
+
+def parse_menu_commands(line):
+    """先验证整行，再按输入顺序展开闭区间，保留重复指令。"""
+    line = line.strip().replace("，", ",").removesuffix(",")
+    result = []
+    for part in line.split(","):
+        match = re.fullmatch(r"(1[0-6]|[0-9])(?:\s*-\s*(1[0-6]|[0-9]))?", part.strip())
+        if not match:
+            raise ValueError("请输入 0 到 16 的菜单编号，例如 1-4 或 8,5,3,1")
+        first = int(match[1])
+        last = int(match[2]) if match[2] else first
+        if last < first:
+            raise ValueError("范围请从小到大填写，例如 10-12")
+        result.extend(str(i) for i in range(first, last + 1))
+    return result
 
 
 def main():
@@ -2861,44 +2891,63 @@ def main():
                 break
         return False
 
+    def run_command(command):
+        if command in RECOGNITION_LIFT_M:
+            return node.add_box(RECOGNITION_LIFT_M[command], confirm_motion,
+                                head_target=RECOGNITION_HEAD_RAD)
+        elif command == "2":
+            return node.pick_box(confirm_motion)
+        elif command == "3":
+            return node.add_table()
+        elif command == "4":
+            return node.pick_box(confirm_motion, release_z_m=HIGH_RELEASE_Z_M)
+        elif command == "6":
+            return node.pick_box(confirm_motion, fixed_seed=True)
+        elif command == "7":
+            print("前/后/左/右 + 距离（默认米），逆时针/顺时针 + 角度（度）。"
+                  "例如 前 10cm、左 0.1、顺时针 90，回车发送，q 返回：", end="", flush=True)
+            move = read_command()
+            if move not in ("", "q"):
+                return node.manual_move(move)
+            return False
+        elif command == "8":
+            return node.align_mobile(confirm_motion)
+        elif command == "9":
+            return node.align_mobile(confirm_motion, aruco=True)
+        elif command in FORWARD_Z_PRESETS or command in CURRENT_ARM_PRESETS:
+            return node.forward_box(command, confirm_motion)
+        elif command in PANEL_COMMANDS:
+            return node.add_forward_panels(PANEL_COMMANDS[command])
+        elif command == "14":
+            return node.pick_box(confirm_motion, release_z_m=HIGH_RELEASE_Z_M, fixed_seed=True)
+        elif command == "0":
+            return node.clear_scene()
+
     # Keep the executor running while the terminal is waiting for the next command.
     Thread(target=read_commands, daemon=True).start()
     confirm_motion = confirm if options.interactive else None
     try:
         while rclpy.ok():
-            print("输入 1 头部 0.785 rad、腰部和升降归零后识别，2 规划抱箱，3 添加桌板，4 规划抱箱（高位松爪），5 头部 0.785 rad、腰部归零、升降至 0.15 m 后识别，6 固定初值抱箱（低位松爪），7 底盘相对移动，8 AprilTag 对齐底盘，9 ArUco 对齐底盘，10/11 向前搬箱（起始高度 0.983/0.688 m），12 添加双层侧板，13 添加单层侧板，14 固定初值抱箱（高位松爪），0 清除，q 退出：", end="", flush=True)
+            print("输入 1 头部 0.785 rad、腰部和升降归零后识别，2 规划抱箱，3 添加桌板，4 规划抱箱（高位松爪），5 头部 0.785 rad、腰部归零、升降至 0.15 m 后识别，6 固定初值抱箱（低位松爪），7 底盘相对移动，8 AprilTag 对齐底盘，9 ArUco 对齐底盘，10/11 固定初值向前搬箱（起始高度 0.983/0.688 m），12 添加双层侧板，13 添加单层侧板，14 固定初值抱箱（高位松爪），15/16 当前双臂初值向前搬箱（起始高度 0.983/0.688 m），0 清除，q 退出。支持批量输入 1-4 或 8,5,3,1：", end="", flush=True)
             command = read_command()
-            if command in RECOGNITION_LIFT_M:
-                node.add_box(RECOGNITION_LIFT_M[command], confirm_motion,
-                             head_target=RECOGNITION_HEAD_RAD)
-            elif command == "2":
-                node.pick_box(confirm_motion)
-            elif command == "3":
-                node.add_table()
-            elif command == "4":
-                node.pick_box(confirm_motion, release_z_m=HIGH_RELEASE_Z_M)
-            elif command == "6":
-                node.pick_box(confirm_motion, fixed_seed=True)
-            elif command == "7":
-                print("前/后/左/右 + 距离（默认米），逆时针/顺时针 + 角度（度）。"
-                      "例如 前 10cm、左 0.1、顺时针 90，回车发送，q 返回：", end="", flush=True)
-                move = read_command()
-                if move not in ("", "q"):
-                    node.manual_move(move)
-            elif command == "8":
-                node.align_mobile(confirm_motion)
-            elif command == "9":
-                node.align_mobile(confirm_motion, aruco=True)
-            elif command in FORWARD_Z_PRESETS:
-                node.forward_box(command, confirm_motion)
-            elif command in PANEL_COMMANDS:
-                node.add_forward_panels(PANEL_COMMANDS[command])
-            elif command == "14":
-                node.pick_box(confirm_motion, release_z_m=HIGH_RELEASE_Z_M, fixed_seed=True)
-            elif command == "0":
-                node.clear_scene()
-            elif command == "q":
+            if command == "q":
                 break
+            if not command:
+                continue
+            try:
+                batch = parse_menu_commands(command)
+            except ValueError as error:
+                print(f"整行未执行，{error}")
+                continue
+            for index, item in enumerate(batch, 1):
+                if not rclpy.ok():
+                    break
+                if len(batch) > 1:
+                    print(f"[{index}/{len(batch)}] 执行菜单 {item}", flush=True)
+                if not run_command(item):
+                    if index < len(batch):
+                        print(f"菜单 {item} 未完成，已取消本批剩余指令")
+                    break
     except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:
