@@ -198,6 +198,7 @@ PLANNER_ID = "RRTConnect"
 PLAN_TIME_SEC = 10.0
 #ik
 IK_TIMEOUT_SEC = 0.05  # 所有 /compute_ik 请求的单次逆解超时（秒）
+FIXED_PICK_IK_ROUNDS = 10  # 输入 6、14 每轮依次尝试纯双臂和左臂主导
 SVC_COMPUTE_IK = "compute_ik"
 SVC_CARTESIAN_PATH = "compute_cartesian_path"
 ARM_SPEED_SCALE = 0.7  # 抱箱和返程共用，后退速度和加速度上限均按此比例缩放
@@ -2058,7 +2059,10 @@ class BoxNode(Node):
 
     def pregrasp_candidates(self, current, pregrasp):
         if self.fixed_seed:
-            yield from self.fixed_pregrasp_candidates(current, pregrasp, FIXED_ARM_SEED)
+            # 按需生成候选，完整路径通过后不再求解下一轮。
+            for attempt in range(1, FIXED_PICK_IK_ROUNDS + 1):
+                self.get_logger().info(f"固定初值抱箱逆解第 {attempt}/{FIXED_PICK_IK_ROUNDS} 轮")
+                yield from self.fixed_pregrasp_candidates(current, pregrasp, FIXED_ARM_SEED)
             return
         log = self.get_logger()
         left_names, right_names = ARM_JOINTS[:6], ARM_JOINTS[6:]

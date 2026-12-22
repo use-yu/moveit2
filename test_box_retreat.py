@@ -390,6 +390,27 @@ class ManualMoveTests(unittest.TestCase):
 
 
 class FixedSeedTests(unittest.TestCase):
+    def test_ten_failed_rounds_keep_timeout_and_order(self):
+        node = Mock(fixed_seed=True)
+        node.fixed_pregrasp_candidates.side_effect = b.BoxNode.fixed_pregrasp_candidates.__get__(node)
+        node._solve_ik.return_value = None
+        poses = {frame: object() for _, _, frame, _ in b.ARMS}
+        self.assertEqual(list(b.BoxNode.pregrasp_candidates(node, {}, poses)), [])
+        calls = node._solve_ik.call_args_list
+        self.assertEqual([c.args[0] for c in calls], ["left_arm", "left_body"] * 10)
+        self.assertTrue(all(c.kwargs["timeout"] == b.IK_TIMEOUT_SEC for c in calls))
+
+    def test_retry_stops_when_next_candidate_is_accepted(self):
+        node = Mock(fixed_seed=True)
+        node.fixed_pregrasp_candidates.side_effect = b.BoxNode.fixed_pregrasp_candidates.__get__(node)
+        poses = {frame: object() for _, _, frame, _ in b.ARMS}
+        node._solve_ik.side_effect = [None, None, b.FIXED_ARM_SEED, b.FIXED_ARM_SEED]
+        candidates = b.BoxNode.pregrasp_candidates(node, {}, poses)
+        self.assertEqual(next(candidates)[0], "dual_arm")
+        candidates.close()
+        self.assertEqual(node.fixed_pregrasp_candidates.call_count, 2)
+        self.assertEqual(node._solve_ik.call_count, 4)
+
     def test_seeds_and_body_following(self):
         node = Mock(fixed_seed=True)
         node.fixed_pregrasp_candidates.side_effect = lambda *args: b.BoxNode.fixed_pregrasp_candidates(node, *args)
@@ -403,11 +424,11 @@ class FixedSeedTests(unittest.TestCase):
         self.assertEqual(next(candidates)[:3], ("dual_arm", b.ARM_JOINTS, {**left, **right}))
         self.assertEqual(node._solve_ik.call_count, 2)
         self.assertEqual(next(candidates)[:3], ("dual_arm_body", b.SHARED_PATH_JOINTS, {**body, **left, **right}))
-        self.assertEqual(list(candidates), [])
+        candidates.close()
         node._solve_ik_candidates_from_seed.assert_not_called()
         calls = node._solve_ik.call_args_list
         self.assertEqual([c.args[0] for c in calls], ["left_arm", "right_arm", "left_body", "right_arm"])
-        self.assertEqual([c.kwargs["timeout"] for c in calls], [0.100] * 4)
+        self.assertEqual([c.kwargs["timeout"] for c in calls], [b.IK_TIMEOUT_SEC] * 4)
         seeds = [c.args[3] for c in calls]
         for seed in seeds[:3]:
             np.testing.assert_allclose(np.rad2deg([seed[n] for n in b.ARM_JOINTS]),
