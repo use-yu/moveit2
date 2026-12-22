@@ -15,11 +15,12 @@
 
 菜单：1 头部 45°、腰部和升降归零后识别，5 头部 45°、腰部归零、升降到 0.15 m 后识别。
 2 规划并执行抱箱，3 添加桌板，4 按高位松爪高度规划并执行抱箱，0 清除障碍物，q 退出。
-2、4 放箱后双臂张开即结束。6 用固定 IK 初值抱箱，保留底盘横移和返程。
+6 用固定 IK 初值抱箱。2、4、6 放箱后双臂张开即结束，不移动底盘或返程。
 7 单次底盘相对移动，输入方向和正数（平移默认米，可写 cm，旋转用度），回车直接发送。
 8 以 AprilTag 的 -Y 轴对齐，9 以 /aruco_poses 中 22、23 号 ArUco 的 -X 轴对齐。
 两者均先旋转再横移、前后移动。9 始终订阅实际话题，--sim 也会发布速度。
 10、11 按基坐标系固定点向前搬箱，起始高度分别为 0.983 m 和 0.688 m，无需视觉识别。
+12、13 只添加输入 10、11 对应的双层、单层侧板。切换时替换原侧板，输入 0 清除所有障碍物。
 --interactive 会在识别位运动、抱箱、底盘移动和返程动作前等待回车确认。
 
 输入 1 或 5 后，在另一终端查看标签坐标（仿真使用 aruco_1）：
@@ -156,8 +157,8 @@ GRASP_OFFSETS = {
     for frame, distances in GRASP_FROM_POS_M.items()
 }
 
-# 后退终点：两 TCP 的中点位于基坐标系 (0.266, 0, 较低的抬升后高度)。
-RETREAT_X_M = 0.266
+# 输入 2、4、6 后退终点：两 TCP 中点位于基坐标系 (RETREAT_X_M, 0, 较低的抬升后高度)。
+RETREAT_X_M = 0.276
 # 各列分别是 TCP 的 +X、+Y、+Z 在 moveit_base_link 下的方向。
 LEVEL_ROTATION = Rotation.from_matrix([[0, 0, 1], [0, -1, 0], [1, 0, 0]])
 
@@ -257,12 +258,15 @@ FORWARD_Z_PRESETS = {  # 起始 Z、参数为 0.747 m 时的抬升终点 Z（m�
     "10": (0.983, 1.105),
     "11": (0.688, 1.398),
 }
-FORWARD_START_X_M = 0.266
+FORWARD_START_X_M = RETREAT_X_M  # 输入 10、11 的预备位及左右侧板与放箱位置一致
 FORWARD_END_X_M = 0.766
 FORWARD_OPEN_Y_M = 0.346  # 左臂取正，右臂取负
 FORWARD_CLOSE_M = 0.080   # 每臂内收、外张距离
 FORWARD_PRELIFT_M = 0.037
 FORWARD_DROP_M = 0.050
+FORWARD_PANEL_THICKNESS_M = 0.050  # 预备位规划时模拟左右箱壁的板厚（m）
+FORWARD_STACK_LAYERS = {"10": 2, "11": 1}
+PANEL_COMMANDS = {"12": "10", "13": "11"}
 
 CARTESIAN_STEP_M = CART_EEF_STEP
 COLLISION_CHECK_STEP_RAD = 0.025
@@ -841,6 +845,25 @@ def box_collision_object(object_id, pose):
     collision.primitives = [SolidPrimitive(type=SolidPrimitive.BOX, dimensions=dimensions)]
     collision.primitive_poses = [make_pose((0.0, 0.0, 0.0), Rotation.identity())]
     return collision
+
+
+def forward_side_panels(command):
+    """按输入 2 放置第一层时的箱底高度，在取箱位置生成左右侧板。"""
+    # 调平后箱体局部 X、Y、Z 分别对应基座的高度、宽度、进深。
+    box_height, width, depth = BOX_SIZE_M
+    height = box_height * FORWARD_STACK_LAYERS[command]
+    bottom_z = RELEASE_Z_M + GRASP_FROM_POS_M["l_box_grasp"][0] - box_height
+    panels = []
+    for name, sign in (("left", 1), ("right", -1)):
+        panel = CollisionObject(id=f"forward_box_side_{name}", operation=CollisionObject.ADD)
+        panel.header.frame_id = SCENE_FRAME
+        center = (FORWARD_START_X_M, sign * width / 2, bottom_z + height / 2)
+        panel.pose = make_pose(center, Rotation.identity())
+        panel.primitives = [SolidPrimitive(type=SolidPrimitive.BOX,
+                                           dimensions=[depth, FORWARD_PANEL_THICKNESS_M, height])]
+        panel.primitive_poses = [Pose(orientation=Quaternion(w=1.0))]
+        panels.append(panel)
+    return panels
 
 
 def box_markers(collision):
@@ -2480,25 +2503,42 @@ class BoxNode(Node):
                 if not self.wait_for_claw(value):
                     return
 
-    def plan_forward_box(self, current, ready, moves):
-        # 相同末端位姿可能对应不同关节构型，先按输入 6 的固定初值求解。
-        for group, names, target, label in self.fixed_pregrasp_candidates(current, ready):
-            if (all(abs(current[name] - target[name]) <= 1e-4 for name in names)
-                    and self.check_pregrasp_endpoint(current, ready, "当前位姿")):
-                lines = self.plan_box_transfers(current, ready, moves)
-                if lines is not None:
-                    return None, lines
-                continue
-            preparation = self.plan_joint_motion(current, target, group, names)
-            if preparation is None or not self.validate_path(preparation, current):
-                continue
-            endpoint = trajectory_state(current, preparation, -1)
-            if not self.check_pregrasp_endpoint(endpoint, ready, label):
-                continue
+    def plan_forward_box(self, command, current, ready, moves):
+        if not self.scene_client.wait_for_service(timeout_sec=TIMEOUT_SEC):
+            self.get_logger().error("无法添加取箱侧板，MoveIt 场景服务不可用")
+            return None
+        panels = forward_side_panels(command)
+        removals = [CollisionObject(id=p.id, operation=CollisionObject.REMOVE) for p in panels]
+        candidates = iter(self.fixed_pregrasp_candidates(current, ready))
+        # 候选生成器按需调用 IK。每次尝试下一构型前先恢复侧板。
+        while True:
+            try:
+                if not self.apply_scene(*panels):
+                    self.get_logger().error("添加取箱侧板失败，停止规划")
+                    return None
+                for group, names, target, label in candidates:
+                    if (all(abs(current[name] - target[name]) <= 1e-4 for name in names)
+                            and self.check_pregrasp_endpoint(current, ready, "当前位姿")):
+                        preparation, endpoint = None, current
+                        break
+                    preparation = self.plan_joint_motion(current, target, group, names)
+                    if preparation is None or not self.validate_path(preparation, current):
+                        continue
+                    endpoint = trajectory_state(current, preparation, -1)
+                    if self.check_pregrasp_endpoint(endpoint, ready, label):
+                        break
+                else:
+                    return None
+            finally:
+                # 后续双臂内收需要接触箱壁，只移除本次的两块板。
+                removed = self.apply_scene(*removals)
+                if not removed:
+                    self.get_logger().error("取箱侧板移除失败，停止规划")
+            if not removed:
+                return None
             lines = self.plan_box_transfers(endpoint, ready, moves)
             if lines is not None:
                 return preparation, lines
-        return None
 
     def forward_box(self, command, confirm=None):
         log = self.get_logger()
@@ -2511,7 +2551,7 @@ class BoxNode(Node):
         if current is None:
             return
         started = monotonic()
-        plan = self.plan_forward_box(current, ready, moves)
+        plan = self.plan_forward_box(command, current, ready, moves)
         log.info(f"输入 {command} 向前搬箱求解时间 {monotonic() - started:.3f} s")
         if plan is None:
             log.error("向前搬箱未找到通过碰撞和同步检查的完整路径，停止执行")
@@ -2649,6 +2689,17 @@ class BoxNode(Node):
 
         return stages
 
+    def add_forward_panels(self, command):
+        if not self.scene_client.wait_for_service(timeout_sec=TIMEOUT_SEC):
+            self.get_logger().error("MoveIt 场景服务不可用，未添加取箱侧板")
+            return
+        # 与自动规划共用侧板 ID，切换层数时覆盖，避免内收时留下重复障碍物。
+        panels = forward_side_panels(command)
+        if self.apply_scene(*panels):
+            height = panels[0].primitives[0].dimensions[2]
+            self.get_logger().info(f"已添加输入 {command} 的左右取箱侧板，"
+                                   f"{FORWARD_STACK_LAYERS[command]} 层，高 {height:.3f} m")
+
     def add_table(self):
         if not self.scene_client.wait_for_service(timeout_sec=TIMEOUT_SEC):
             self.get_logger().error("MoveIt 的 apply_planning_scene 服务不可用")
@@ -2761,7 +2812,7 @@ def main():
     confirm_motion = confirm if options.interactive else None
     try:
         while rclpy.ok():
-            print("输入 1 头部 45°、腰部和升降归零后识别，2 规划抱箱，3 添加桌板，4 规划抱箱（高位松爪），5 头部 45°、腰部归零、升降至 0.15 m 后识别，6 固定初值规划并执行抱箱，7 底盘相对移动，8 AprilTag 对齐底盘，9 ArUco 对齐底盘，10/11 向前搬箱（起始高度 0.983/0.688 m），0 清除，q 退出：", end="", flush=True)
+            print("输入 1 头部 45°、腰部和升降归零后识别，2 规划抱箱，3 添加桌板，4 规划抱箱（高位松爪），5 头部 45°、腰部归零、升降至 0.15 m 后识别，6 固定初值规划并执行抱箱，7 底盘相对移动，8 AprilTag 对齐底盘，9 ArUco 对齐底盘，10/11 向前搬箱（起始高度 0.983/0.688 m），12 添加双层侧板，13 添加单层侧板，0 清除，q 退出：", end="", flush=True)
             command = read_command()
             if command in RECOGNITION_LIFT_M:
                 node.add_box(RECOGNITION_LIFT_M[command], confirm_motion,
@@ -2773,7 +2824,7 @@ def main():
             elif command == "4":
                 node.pick_box(confirm_motion, release_z_m=HIGH_RELEASE_Z_M)
             elif command == "6":
-                node.pick_box(confirm_motion, fixed_seed=True, return_after=True)
+                node.pick_box(confirm_motion, fixed_seed=True)
             elif command == "7":
                 print("前/后/左/右 + 距离（默认米），逆时针/顺时针 + 角度（度）。"
                       "例如 前 10cm、左 0.1、顺时针 90，回车发送，q 返回：", end="", flush=True)
@@ -2786,6 +2837,8 @@ def main():
                 node.align_mobile(confirm_motion, aruco=True)
             elif command in FORWARD_Z_PRESETS:
                 node.forward_box(command, confirm_motion)
+            elif command in PANEL_COMMANDS:
+                node.add_forward_panels(PANEL_COMMANDS[command])
             elif command == "0":
                 node.clear_scene()
             elif command == "q":

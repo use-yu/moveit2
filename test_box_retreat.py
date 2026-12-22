@@ -17,8 +17,8 @@ class ForwardBoxTests(unittest.TestCase):
                     ready, moves = b.forward_box_targets(command)
                 top = height + delta
                 expected = [
-                    (.266, .346, start), (.266, .266, start), (.266, .266, start + .037),
-                    (.266, .266, top), (.766, .266, top), (.766, .266, top - .05),
+                    (.276, .346, start), (.276, .266, start), (.276, .266, start + .037),
+                    (.276, .266, top), (.766, .266, top), (.766, .266, top - .05),
                     (.766, .346, top - .05),
                 ]
                 for pair, (x, y, z) in zip([ready, *[m[1] for m in moves]], expected, strict=True):
@@ -26,6 +26,80 @@ class ForwardBoxTests(unittest.TestCase):
                         np.testing.assert_allclose(b.position_xyz(pair[frame]), [x, sign*y, z])
                         np.testing.assert_allclose(b.pose_rotation(pair[frame]).as_matrix(),
                                                    b.LEVEL_ROTATION.as_matrix(), atol=1e-12)
+
+    def test_forward_panel_geometry(self):
+        for command, height in (("10", .622), ("11", .311)):
+            panels = b.forward_side_panels(command)
+            self.assertEqual(len({p.id for p in panels}), 2)
+            for panel, y in zip(panels, (.296, -.296), strict=True):
+                self.assertEqual(panel.header.frame_id, b.SCENE_FRAME)
+                self.assertEqual(panel.operation, b.CollisionObject.ADD)
+                np.testing.assert_allclose(panel.primitives[0].dimensions, [.395, .05, height])
+                np.testing.assert_allclose(b.position_xyz(panel.pose), [.276, y, .429 + height / 2])
+
+    def test_panel_menu_adds_only_the_requested_obstacles(self):
+        from io import StringIO
+        add_panels = b.BoxNode.add_forward_panels
+        with patch.object(b, "BoxNode") as cls, patch.object(b, "rclpy"), patch("builtins.print"), \
+                patch("sys.argv", ["box.py"]), patch("sys.stdin", StringIO("12\n13\nq\n")):
+            node = cls.return_value
+            node.add_forward_panels.side_effect = add_panels.__get__(node)
+            b.main()
+        calls = node.apply_scene.call_args_list
+        self.assertEqual(len(calls), 2)
+        for call, command in zip(calls, ("10", "11")):
+            self.assertEqual(list(call.args), b.forward_side_panels(command))
+        node.forward_box.assert_not_called()
+        node.execute_trajectory.assert_not_called()
+
+    def test_panels_cover_preparation_and_retry_only(self):
+        node = Mock()
+        current = {"joint": 0.}
+        ready, moves = b.forward_box_targets("10")
+        active = set()
+        def scene(*objects):
+            self.assertEqual(len(objects), 2)
+            for obj in objects:
+                if obj.operation == b.CollisionObject.ADD:
+                    active.add(obj.id)
+                else:
+                    active.remove(obj.id)
+            return True
+        def candidates(*args):
+            for value in (1., 2.):
+                self.assertEqual(len(active), 2)
+                yield "dual_arm", ["joint"], {"joint": value}, "test"
+        def preparation(*args):
+            self.assertEqual(len(active), 2)
+            return b.RobotTrajectory()
+        def validate(*args):
+            self.assertEqual(len(active), 2)
+            return True
+        def transfers(*args):
+            self.assertFalse(active)
+            return None if node.plan_box_transfers.call_count == 1 else ["ok"]
+        node.apply_scene.side_effect = scene
+        node.fixed_pregrasp_candidates.side_effect = candidates
+        node.plan_joint_motion.side_effect = preparation
+        node.validate_path.side_effect = validate
+        node.plan_box_transfers.side_effect = transfers
+        with patch.object(b, "trajectory_state", return_value=current):
+            plan = b.BoxNode.plan_forward_box(node, "10", current, ready, moves)
+        self.assertEqual(plan[1], ["ok"])
+        self.assertEqual(node.apply_scene.call_count, 4)
+        self.assertFalse(active)
+
+    def test_panel_cleanup_and_failures(self):
+        ready, moves = b.forward_box_targets("11")
+        for add, remove in ((False, True), (True, False), (True, True)):
+            node = Mock()
+            node.apply_scene.side_effect = [add, remove]
+            node.fixed_pregrasp_candidates.return_value = [("dual_arm", [], {}, "test")] if not remove else []
+            self.assertIsNone(b.BoxNode.plan_forward_box(node, "11", {}, ready, moves))
+            added, removed = node.apply_scene.call_args_list
+            self.assertEqual([p.id for p in added.args], [p.id for p in removed.args])
+            self.assertTrue(all(p.operation == b.CollisionObject.REMOVE for p in removed.args))
+            node.plan_box_transfers.assert_not_called()
 
     def test_forward_sequence(self):
         for command in ("10", "11"):
@@ -68,7 +142,7 @@ class ForwardBoxTests(unittest.TestCase):
             node.fixed_pregrasp_candidates.side_effect = b.BoxNode.fixed_pregrasp_candidates.__get__(node)
             node._solve_ik.side_effect = [None, current, current]
             node.check_pregrasp_endpoint.return_value = True
-            plan = b.BoxNode.plan_forward_box(node, current, ready, moves)
+            plan = b.BoxNode.plan_forward_box(node, command, current, ready, moves)
             self.assertEqual(plan, (None, node.plan_box_transfers.return_value))
             calls = node._solve_ik.call_args_list
             self.assertEqual([c.args[0] for c in calls], ["left_arm", "left_body", "right_arm"])
@@ -89,17 +163,19 @@ class ForwardBoxTests(unittest.TestCase):
         node.execute_trajectory.assert_not_called()
         node.wait_for_claw.assert_not_called()
 
-    def test_only_six_returns_after_placement(self):
+    def test_pick_commands_stop_after_placement(self):
         from io import StringIO
         pick = b.BoxNode.pick_box
         with patch.object(b, "BoxNode") as cls, patch.object(b, "rclpy"), patch("builtins.print"), \
-                patch("sys.argv", ["box.py"]), patch("sys.stdin", StringIO("2\n4\n6\n10\n11\nq\n")):
+                patch("sys.argv", ["box.py"]), patch("sys.stdin", StringIO("2\n3\n4\n6\n10\n11\nq\n")):
             node = cls.return_value
             node.pick_box.side_effect = pick.__get__(node)
             b.main()
         self.assertEqual(node._pick_box.call_count, 3)
-        node.move_mobile_after_placement.assert_called_once_with()
-        node.return_box.assert_called_once_with(node._pick_box.return_value, None)
+        node.add_table.assert_called_once_with()
+        self.assertTrue(node.pick_box.call_args_list[-1].kwargs["fixed_seed"])
+        node.move_mobile_after_placement.assert_not_called()
+        node.return_box.assert_not_called()
         self.assertEqual([c.args[0] for c in node.forward_box.call_args_list], ["10", "11"])
 
 
@@ -599,7 +675,7 @@ class RetreatTests(unittest.TestCase):
             expected[1, 3] = .532
             np.testing.assert_allclose(np.linalg.solve(left, right), expected, atol=1e-12)
         for pose, y in zip(poses.values(), [.266, -.266]):
-            np.testing.assert_allclose(b.position_xyz(pose), [.266, y, min(heights)])
+            np.testing.assert_allclose(b.position_xyz(pose), [.276, y, min(heights)])
             np.testing.assert_allclose(b.pose_rotation(pose).as_matrix(),
                                        [[0, 0, 1], [0, -1, 0], [1, 0, 0]], atol=1e-12)
 
@@ -620,8 +696,8 @@ class RetreatTests(unittest.TestCase):
             np.testing.assert_allclose(np.linalg.solve(a, c), expected, atol=1e-12)
             self.assertTrue(path.matches(poses, t))
         height = min(left.position.z, right.position.z)
-        np.testing.assert_allclose(a[:3, 3], [.266, .269, height], atol=1e-12)
-        np.testing.assert_allclose(c[:3, 3], [.266, -.269, height], atol=1e-12)
+        np.testing.assert_allclose(a[:3, 3], [.276, .269, height], atol=1e-12)
+        np.testing.assert_allclose(c[:3, 3], [.276, -.269, height], atol=1e-12)
         with self.assertRaises(ValueError):
             b.RigidRetreat(dict.fromkeys(starts, left))
 
