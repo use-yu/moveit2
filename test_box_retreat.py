@@ -17,7 +17,7 @@ class ForwardBoxTests(unittest.TestCase):
                     ready, moves = b.forward_box_targets(command)
                 top = height + delta
                 expected = [
-                    (.276, .346, start), (.276, .266, start), (.276, .266, start + .037),
+                    (.276, .346, start), (.276, .266, start), (.276, .266, start + .05),
                     (.276, .266, top), (.766, .266, top), (.766, .266, top - .05),
                     (.766, .346, top - .05),
                 ]
@@ -26,6 +26,30 @@ class ForwardBoxTests(unittest.TestCase):
                         np.testing.assert_allclose(b.position_xyz(pair[frame]), [x, sign*y, z])
                         np.testing.assert_allclose(b.pose_rotation(pair[frame]).as_matrix(),
                                                    b.LEVEL_ROTATION.as_matrix(), atol=1e-12)
+
+    def test_forward_at_or_below_prelift(self):
+        for command, prelift, equal_setting in (("10", 1.033, .675), ("11", .738, .087)):
+            for drop in (0., .02):
+                with patch.object(b, "FORWARD_HEIGHT_M", equal_setting - drop):
+                    _, moves = b.forward_box_targets(command)
+                    node = Mock()
+                    stages = [(label, i, {}, None) for i, (label, _) in enumerate(moves)]
+                    node.plan_forward_box.return_value = (None, stages)
+                    node.prepare_transfer_for_execution.side_effect = lambda stages, *_: stages
+                    events = []
+                    node.execute_trajectory.side_effect = lambda i, *_: events.append(i) or True
+                    node.wait_for_claw.side_effect = lambda value: events.append(value) or True
+                    b.BoxNode.forward_box(node, command)
+                expected = [(.276, prelift), (.766, prelift)]
+                if drop:
+                    expected.append((.766, prelift - drop))
+                expected.extend([(.766, prelift - drop - .05)] * 2)
+                for (_, pair), (x, z) in zip(moves[1:], expected, strict=True):
+                    for pose in pair.values():
+                        np.testing.assert_allclose([pose.position.x, pose.position.z], [x, z])
+                release = 3 if drop else 2
+                self.assertEqual(events, [0, 1, b.CLAW_CLOSED, *range(2, release + 1),
+                                          b.CLAW_OPEN, release + 1, release + 2])
 
     def test_forward_panel_geometry(self):
         for command, height in (("10", .622), ("11", .311)):
@@ -124,7 +148,9 @@ class ForwardBoxTests(unittest.TestCase):
             b.BoxNode.forward_box(node, command)
             self.assertEqual([c.args[0] for c in node._solve_ik.call_args_list], ["left_arm", "right_arm"])
             for call in node._solve_ik.call_args_list:
-                self.assertEqual(call.args[3], b.FIXED_ARM_SEED)
+                np.testing.assert_allclose(
+                    np.rad2deg([call.args[3][name] for name in b.ARM_JOINTS]),
+                    [11, -27, -88, -64, -37, -136, -11, 28, 88, 65, 36, -45])
             node.pregrasp_candidates.assert_not_called()
             labels = [label for label, _ in b.forward_box_targets(command)[1]]
             self.assertEqual(events[1:], [*labels[:2], b.CLAW_CLOSED, *labels[2:4], b.CLAW_OPEN, *labels[4:]])
@@ -146,7 +172,7 @@ class ForwardBoxTests(unittest.TestCase):
             self.assertEqual(plan, (None, node.plan_box_transfers.return_value))
             calls = node._solve_ik.call_args_list
             self.assertEqual([c.args[0] for c in calls], ["left_arm", "left_body", "right_arm"])
-            self.assertEqual(calls[1].args[3], {**b.FIXED_ARM_SEED, "body_joint1": 0., "body_joint2": 0.})
+            self.assertEqual(calls[1].args[3], {**b.FORWARD_ARM_SEED, "body_joint1": 0., "body_joint2": 0.})
             node.plan_joint_motion.assert_not_called()
             node._solve_ik_candidates_from_seed.assert_not_called()
 

@@ -175,11 +175,15 @@ ARMS = (
 )
 GRASP_BASE_FRAMES = {frame: f"{link[0]}_base_link" for _, link, frame, _ in ARMS}
 ARM_JOINTS = tuple(f"{side}_arm_joint{i}" for side in "lr" for i in range(1, 7))
-FIXED_ARM_SEED = dict(zip(ARM_JOINTS, map(math.radians, (  # 输入 6、10、11、14 共用的双臂 IK 初值（度）
+FIXED_ARM_SEED = dict(zip(ARM_JOINTS, map(math.radians, (  # 输入 6、14 的双臂 IK 初值（度）
     # 32, -51, -52, -78, -57, -136,
     # -33, 47, 46, 86, 57, -45,
     19, -36, -81, -64, -29, -136,
     -20, 31, 76, 74, 29, -45,
+)), strict=True))
+FORWARD_ARM_SEED = dict(zip(ARM_JOINTS, map(math.radians, (  # 输入 10、11 的双臂 IK 初值（度）
+    11, -27, -88, -64, -37, -136,
+    -11, 28, 88, 65, 36, -45,
 )), strict=True))
 TORSO_JOINTS = ("body_joint1", "body_joint2")
 RECOGNITION_LIFT_M = {"1": 0.0, "5": 0.15}  # 升降绝对位置，腰部均为 0 rad
@@ -263,7 +267,7 @@ FORWARD_START_X_M = RETREAT_X_M  # 输入 10、11 的预备位及左右侧板与
 FORWARD_END_X_M = 0.766
 FORWARD_OPEN_Y_M = 0.346  # 左臂取正，右臂取负
 FORWARD_CLOSE_M = 0.080   # 每臂内收、外张距离
-FORWARD_PRELIFT_M = 0.037
+FORWARD_PRELIFT_M = 0.050  # 输入 10、11 内收后先抬高 5 cm 再合爪
 FORWARD_DROP_M = 0.050
 FORWARD_PANEL_THICKNESS_M = 0.050  # 预备位规划时模拟左右箱壁的板厚（m）
 FORWARD_STACK_LAYERS = {"10": 2, "11": 1}
@@ -422,12 +426,15 @@ def point_time_ns(point):
 
 
 def forward_box_targets(command):
-    """返回预备位和六段绝对 TCP 目标，重规划时仍以基坐标系固定点为准。"""
+    """返回预备位和各段绝对 TCP 目标，重规划时仍以基坐标系固定点为准。"""
     start_z, nominal_z = FORWARD_Z_PRESETS[command]
-    lift_z = nominal_z + (FORWARD_HEIGHT_M - 0.747)
+    release_z = nominal_z + (FORWARD_HEIGHT_M - 0.747)
     prelift_z = start_z + FORWARD_PRELIFT_M
-    if not isfinite(lift_z) or lift_z <= prelift_z:
-        raise ValueError(f"输入 {command} 的抬升终点必须高于预抬高度 {prelift_z:.3f} m")
+    if not isfinite(release_z):
+        raise ValueError(f"输入 {command} 的动态高度无效")
+    # 高度相等时跳过零距离段，避免浮点误差触发额外的直线规划。
+    if math.isclose(release_z, prelift_z, abs_tol=1e-9):
+        release_z = prelift_z
 
     def pair(x, y, z):
         return {frame: make_pose((x, -side * y, z), LEVEL_ROTATION)
@@ -436,15 +443,25 @@ def forward_box_targets(command):
     x0, x1 = FORWARD_START_X_M, FORWARD_END_X_M
     opened = FORWARD_OPEN_Y_M
     closed = opened - FORWARD_CLOSE_M
-    end_z = lift_z - FORWARD_DROP_M
-    return pair(x0, opened, start_z), (
+    end_z = release_z - FORWARD_DROP_M
+    moves = [
         (f"双臂各内收 {FORWARD_CLOSE_M*100:g} cm", pair(x0, closed, start_z)),
         (f"双臂抬高 {FORWARD_PRELIFT_M*100:g} cm 后合爪", pair(x0, closed, prelift_z)),
-        (f"双臂抬升至 Z={lift_z:.3f} m", pair(x0, closed, lift_z)),
-        (f"双臂前移至 X={x1:.3f} m 后松爪", pair(x1, closed, lift_z)),
+    ]
+    # 持箱时只在较高处前移，低位放箱先前移再下降。
+    if release_z > prelift_z:
+        moves.append((f"双臂抬升至 Z={release_z:.3f} m", pair(x0, closed, release_z)))
+    forward_label = f"双臂前移至 X={x1:.3f} m"
+    if release_z < prelift_z:
+        moves.append((forward_label, pair(x1, closed, prelift_z)))
+        moves.append((f"双臂下降至 Z={release_z:.3f} m 后松爪", pair(x1, closed, release_z)))
+    else:
+        moves.append((forward_label + " 后松爪", pair(x1, closed, release_z)))
+    moves.extend((
         (f"双臂下降 {FORWARD_DROP_M*100:g} cm", pair(x1, closed, end_z)),
         (f"双臂各张开 {FORWARD_CLOSE_M*100:g} cm", pair(x1, opened, end_z)),
-    )
+    ))
+    return pair(x0, opened, start_z), tuple(moves)
 
 
 def trajectory_state(start, trajectory, point_index):
@@ -1977,14 +1994,14 @@ class BoxNode(Node):
         self.get_logger().error("箱体碰撞体恢复失败，请输入 1 或 5 重新识别")
         return False
 
-    def fixed_pregrasp_candidates(self, current, pregrasp):
+    def fixed_pregrasp_candidates(self, current, pregrasp, arm_seed):
         """每种模式只求一次，纯臂保持实测躯干，联动从零位开始求解。"""
         (left_group, left_link, left_frame, _), (right_group, right_link, right_frame, _) = ARMS
         for group, lead, names in (
             ("dual_arm", left_group, ARM_JOINTS),
             ("dual_arm_body", "left_body", SHARED_PATH_JOINTS),
         ):
-            seed = {**current, **FIXED_ARM_SEED}
+            seed = {**current, **arm_seed}
             if lead == "left_body":
                 seed.update(dict.fromkeys(TORSO_JOINTS, 0.0))
             left = self._solve_ik(lead, left_link, pregrasp[left_frame], seed, plan_frame=SCENE_FRAME)
@@ -2004,7 +2021,7 @@ class BoxNode(Node):
 
     def pregrasp_candidates(self, current, pregrasp):
         if self.fixed_seed:
-            yield from self.fixed_pregrasp_candidates(current, pregrasp)
+            yield from self.fixed_pregrasp_candidates(current, pregrasp, FIXED_ARM_SEED)
             return
         log = self.get_logger()
         left_names, right_names = ARM_JOINTS[:6], ARM_JOINTS[6:]
@@ -2541,7 +2558,7 @@ class BoxNode(Node):
             return None
         panels = forward_side_panels(command)
         removals = [CollisionObject(id=p.id, operation=CollisionObject.REMOVE) for p in panels]
-        candidates = iter(self.fixed_pregrasp_candidates(current, ready))
+        candidates = iter(self.fixed_pregrasp_candidates(current, ready, FORWARD_ARM_SEED))
         # 候选生成器按需调用 IK。每次尝试下一构型前先恢复侧板。
         while True:
             try:
@@ -2605,8 +2622,8 @@ class BoxNode(Node):
             if not self.execute_trajectory(preparation, label, current):
                 return
 
-        # 内收后先抬高再合爪，前移结束先松爪再下降。
-        claw_after = {1: CLAW_CLOSED, 3: CLAW_OPEN}
+        # 预抬后合爪，到达动态高度后松爪，最后两段始终为下降和外张。
+        claw_after = {1: CLAW_CLOSED, len(moves) - 3: CLAW_OPEN}
         for index, (label, _) in enumerate(moves):
             if confirm is not None and not confirm(f"按回车{label}，输入 q 退出："):
                 return
