@@ -1052,6 +1052,7 @@ class BoxNode(Node):
             MarkerArray, BOX_MARKER_TOPIC, QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
         )
         self.scene_boxes = {}
+        self.pick_obstacles = ()  # 识别时的箱体快照，仅供预备位规划使用
         self.box_regions = None
         self.region_timer = self.create_timer(1.0, self.refresh_box_regions)
         self.frame_poses = {}
@@ -1301,7 +1302,7 @@ class BoxNode(Node):
                   f"{', '.join(self.frame_poses)}{RESET}")
 
     def apply_box(self, marker_pose, box_pose, grasp_boxes, other_boxes):
-        # 抓取流程只移除 BOX_ID，其他箱体在接近、搬运和返程时保留。
+        # 目标箱和其余识别箱分别保留 ID，接近时按 ID 批量移除。
         collision = box_collision_object(BOX_ID, box_pose)
         boxes = {BOX_ID: collision}
         for marker_id, pose in other_boxes.items():
@@ -1324,6 +1325,7 @@ class BoxNode(Node):
             self.frame_poses.clear()
             return False
         self.box_collision = collision
+        self.pick_obstacles = tuple(boxes.values())
         self.grasp_boxes = grasp_boxes
         self.frame_poses = frames
         self.pick_moves = {}
@@ -1579,7 +1581,7 @@ class BoxNode(Node):
         )
         return solutions
 
-    def plan_joint_motion(self, current, target, group, names):
+    def plan_joint_motion(self, current, target, group, names, *, obstacles=()):
         # The plan-only branch of grasp_actor._move_once.
         log = self.get_logger()
         if not self.plan_client.wait_for_server(timeout_sec=10.0):
@@ -1587,6 +1589,12 @@ class BoxNode(Node):
             return None
         goal = MoveGroup.Goal()
         goal.planning_options.plan_only = True
+        if obstacles:
+            # MoveGroup 在场景副本上规划，不向全局场景恢复已移除的箱体。
+            diff = goal.planning_options.planning_scene_diff
+            diff.is_diff = True
+            diff.robot_state.is_diff = True
+            diff.world.collision_objects = list(obstacles)
         plan = goal.request
         plan.group_name = group
         plan.planner_id = PLANNER_ID
@@ -2011,13 +2019,6 @@ class BoxNode(Node):
                     return False
         return True
 
-    def restore_box_collision(self, collision):
-        if self.apply_scene(collision):
-            return True
-        self.box_collision = None
-        self.get_logger().error("箱体碰撞体恢复失败，请输入 1 或 5 重新识别")
-        return False
-
     def fixed_pregrasp_candidates(self, current, pregrasp, arm_seed):
         """每种模式只求一次，纯臂保持实测躯干，联动从零位开始求解。"""
         (left_group, left_link, left_frame, _), (right_group, right_link, right_frame, _) = ARMS
@@ -2166,7 +2167,7 @@ class BoxNode(Node):
                 return [(label, trajectory, start, (starts, targets)), *rest]
         return None
 
-    def plan_box_pick(self, current, collision, moves):
+    def plan_box_pick(self, current, moves):
         log = self.get_logger()
         grasp = {frame: self.frame_poses[frame] for _, _, frame, _ in ARMS}
         pregrasp = {
@@ -2176,16 +2177,21 @@ class BoxNode(Node):
         }
         cache = {}
         for group, names, target, label in self.pregrasp_candidates(current, pregrasp):
+            # 首次开始直线规划时按 ID 批量移除，后续候选和实际执行沿用该场景。
+            if self.scene_boxes:
+                removals = [CollisionObject(id=key, operation=CollisionObject.REMOVE)
+                            for key in self.scene_boxes]
+                if not self.apply_scene(*removals):
+                    log.error("移除识别箱体失败，停止抱箱规划")
+                    return None
             candidate = {**current, **target}
-            lines = self.plan_box_lines(candidate, collision, pregrasp, grasp, moves, cache)
-            if self.box_collision is None:
-                return None
+            lines = self.plan_box_lines(candidate, pregrasp, grasp, moves, cache)
             if lines is None:
                 log.info(f"[unload] {label}：至少一段双臂直线不可行，换下一构型")
                 continue
             log.info(f"[unload] {label}：左右直线和同步碰撞检查均通过，已缓存同步轨迹")
             started = monotonic()
-            preparation = self.plan_joint_motion(current, target, group, names)
+            preparation = self.plan_joint_motion(current, target, group, names, obstacles=self.pick_obstacles)
             used_ms = (monotonic() - started) * 1000
             log.info(f"[unload] {label}: {used_ms:.1f} ms "
                      f"({'planned' if preparation is not None else 'failed'})")
@@ -2196,9 +2202,7 @@ class BoxNode(Node):
             if endpoint_delta > 1e-4:
                 log.info(f"[unload] {label}：OMPL 末点与 IK 目标最大偏差 "
                          f"{endpoint_delta:.6f}，按实际末点更新直线缓存")
-                lines = self.plan_box_lines(endpoint, collision, pregrasp, grasp, moves, cache)
-                if self.box_collision is None:
-                    return None
+                lines = self.plan_box_lines(endpoint, pregrasp, grasp, moves, cache)
                 if lines is None:
                     continue
             if not self.check_pregrasp_endpoint(endpoint, pregrasp, label):
@@ -2211,21 +2215,13 @@ class BoxNode(Node):
         log.error("[unload] 左点1/右点2 的纯臂及 dual_arm_body 候选全部失败")
         return None
 
-    def plan_box_lines(self, start, collision, pregrasp, grasp, moves, cache):
-        lines = None
-        # Cartesian services read the live scene. Restore the box before any execution.
-        try:
-            if not self.apply_scene(CollisionObject(id=BOX_ID, operation=CollisionObject.REMOVE)):
-                return None
-            for approach in self.cartesian_candidates(start, pregrasp, grasp, cache=cache):
-                at_grasp = trajectory_state(start, approach, -1)
-                transfers = self.plan_box_transfers(at_grasp, grasp, moves)
-                if transfers is not None:
-                    lines = [("双臂直线接近", approach, start, (pregrasp, grasp)), *transfers]
-                    break
-        finally:
-            restored = self.restore_box_collision(collision)
-        return lines if restored else None
+    def plan_box_lines(self, start, pregrasp, grasp, moves, cache):
+        for approach in self.cartesian_candidates(start, pregrasp, grasp, cache=cache):
+            at_grasp = trajectory_state(start, approach, -1)
+            transfers = self.plan_box_transfers(at_grasp, grasp, moves)
+            if transfers is not None:
+                return [("双臂直线接近", approach, start, (pregrasp, grasp)), *transfers]
+        return None
 
     def log_arrival_error(self, label, endpoint):
         # 同一参考系下比较实测关节和本段轨迹末点的 FK，偏差方向为实测减目标。
@@ -2662,8 +2658,7 @@ class BoxNode(Node):
             self.fixed_seed = False
 
     def _pick_box(self, confirm, release_z_m):
-        collision = self.box_collision
-        if collision is None:
+        if self.box_collision is None:
             self.get_logger().error("请先输入 1 或 5 识别并添加箱体")
             return
         moves = self.box_transfer_moves(release_z_m)
@@ -2678,7 +2673,7 @@ class BoxNode(Node):
         if current is None:
             return
         started = monotonic()
-        stages = self.plan_box_pick(current, collision, moves)
+        stages = self.plan_box_pick(current, moves)
         elapsed = monotonic() - started
         result = "成功" if stages is not None else "失败"
         print(f"抱箱规划{result}，总求解时间 {elapsed:.3f} s", flush=True)
@@ -2708,9 +2703,6 @@ class BoxNode(Node):
             ):
                 self.get_logger().error(f"{label}的实际关节状态与规划起点不一致")
                 return
-            if index == 1 and not self.apply_scene(CollisionObject(id=BOX_ID, operation=CollisionObject.REMOVE)):
-                self.restore_box_collision(collision)
-                return
             # 所有搬运段均已在开始前规划。实测偏差过大时停止，不在持箱时改道。
             if index >= 2 and any(abs(actual[name] - expected[name]) > MOVEIT_START_TOLERANCE
                                   for name in trajectory.joint_trajectory.joint_names):
@@ -2724,7 +2716,6 @@ class BoxNode(Node):
                     f"后退局部定时，规划峰值占 YAML 上限（速度/加速度，"
                     f"统一限制 {ARM_SPEED_SCALE:.0%}）{details}")
             if index == 1:
-                # The box is out of the scene after contact; require a fresh detection for a new pick.
                 self.box_collision = None
                 self.grasp_boxes.clear()
             if index == 2:
