@@ -148,6 +148,7 @@ class ForwardBoxTests(unittest.TestCase):
             b.BoxNode.forward_box(node, command)
             self.assertEqual([c.args[0] for c in node._solve_ik.call_args_list], ["left_arm", "right_arm"])
             for call in node._solve_ik.call_args_list:
+                self.assertEqual(call.kwargs["timeout"], 0.1)
                 np.testing.assert_allclose(
                     np.rad2deg([call.args[3][name] for name in b.ARM_JOINTS]),
                     [11, -27, -88, -64, -37, -136, -11, 28, 88, 65, 36, -45])
@@ -172,6 +173,7 @@ class ForwardBoxTests(unittest.TestCase):
             self.assertEqual(plan, (None, node.plan_box_transfers.return_value))
             calls = node._solve_ik.call_args_list
             self.assertEqual([c.args[0] for c in calls], ["left_arm", "left_body", "right_arm"])
+            self.assertEqual([c.kwargs["timeout"] for c in calls], [0.1] * 3)
             self.assertEqual(calls[1].args[3], {**b.FORWARD_ARM_SEED, "body_joint1": 0., "body_joint2": 0.})
             node.plan_joint_motion.assert_not_called()
             node._solve_ik_candidates_from_seed.assert_not_called()
@@ -346,6 +348,7 @@ class FixedSeedTests(unittest.TestCase):
         node._solve_ik_candidates_from_seed.assert_not_called()
         calls = node._solve_ik.call_args_list
         self.assertEqual([c.args[0] for c in calls], ["left_arm", "right_arm", "left_body", "right_arm"])
+        self.assertEqual([c.kwargs["timeout"] for c in calls], [0.100] * 4)
         seeds = [c.args[3] for c in calls]
         for seed in seeds[:3]:
             np.testing.assert_allclose(np.rad2deg([seed[n] for n in b.ARM_JOINTS]),
@@ -691,10 +694,8 @@ class RetreatTests(unittest.TestCase):
             node.apply_scene(b.CollisionObject(operation=b.CollisionObject.REMOVE))
             self.assertFalse(node.scene_boxes)
 
-    def test_all_detected_boxes_removed_and_restored_during_line_planning(self):
+    def test_pick_panels_only_in_pregrasp_request_and_no_box_restore(self):
         node = self.node
-        node.remove_box_collisions.side_effect = b.BoxNode.remove_box_collisions.__get__(node)
-        node.restore_box_collisions.side_effect = b.BoxNode.restore_box_collisions.__get__(node)
         node.apply_scene.side_effect = b.BoxNode.apply_scene.__get__(node)
         future = node.scene_client.call_async.return_value
         future.exception.return_value = None
@@ -702,18 +703,44 @@ class RetreatTests(unittest.TestCase):
         boxes = {b.BOX_ID: node.box_collision, "aruco_box_1": b.box_collision_object(
             "aruco_box_1", node.box_collision.pose)}
         node.scene_boxes = boxes.copy()
+        node.pick_obstacles = tuple(boxes.values())
+        current = dict.fromkeys(b.ARM_JOINTS, 0.)
+        node.pregrasp_candidates.return_value = [("dual_arm", b.ARM_JOINTS, current, "test")] * 2
+        node.plan_box_lines.side_effect = b.BoxNode.plan_box_lines.__get__(node)
+        node.plan_joint_motion.side_effect = b.BoxNode.plan_joint_motion.__get__(node)
+        node._spin_until.return_value = False
+        tr = b.RobotTrajectory()
+        tr.joint_trajectory.points = [b.JointTrajectoryPoint()]
+        node.plan_box_transfers.return_value = []
+
         def approach(*args, **kwargs):
             self.assertEqual(node.scene_boxes, {})
-            return []
+            return [tr]
+
         node.cartesian_candidates.side_effect = approach
         with patch.object(b.rclpy, "spin_until_future_complete"):
-            self.assertIsNone(b.BoxNode.plan_box_lines(node, {}, node.box_collision, {}, {}, [], {}))
-        self.assertEqual(node.scene_boxes, boxes)
-        remove, restore = node.scene_client.call_async.call_args_list
-        objects = remove.args[0].scene.world.collision_objects
+            self.assertIsNone(b.BoxNode.plan_box_pick(node, current, []))
+        self.assertEqual(node.scene_boxes, {})
+        node.scene_client.call_async.assert_called_once()
+        objects = node.scene_client.call_async.call_args.args[0].scene.world.collision_objects
         self.assertEqual({obj.id for obj in objects}, set(boxes))
         self.assertTrue(all(obj.operation == b.CollisionObject.REMOVE for obj in objects))
-        self.assertEqual(restore.args[0].scene.world.collision_objects, list(boxes.values()))
+        self.assertEqual(node.plan_client.send_goal_async.call_count, 2)
+        for call in node.plan_client.send_goal_async.call_args_list:
+            options = call.args[0].planning_options
+            self.assertTrue(options.plan_only)
+            diff = options.planning_scene_diff
+            self.assertTrue(diff.is_diff and diff.robot_state.is_diff)
+            self.assertEqual(diff.world.collision_objects, [*boxes.values(), *b.forward_side_panels("10")])
+
+    def test_pick_stops_if_box_removal_fails(self):
+        node = self.node
+        node.scene_boxes = {b.BOX_ID: node.box_collision}
+        node.pregrasp_candidates.return_value = [("dual_arm", b.ARM_JOINTS, {}, "test")]
+        node.apply_scene.return_value = False
+        self.assertIsNone(b.BoxNode.plan_box_pick(node, {}, []))
+        node.plan_box_lines.assert_not_called()
+        node.plan_joint_motion.assert_not_called()
 
     def test_each_arm_uses_its_own_calibration(self):
         identity = b.make_pose([0, 0, 0], Rotation.identity())
@@ -728,7 +755,7 @@ class RetreatTests(unittest.TestCase):
             poses, boxes, others = b.BoxNode.box_poses(self.node, {0: marker}, {b.HEAD_JOINT: 0.})
         b.BoxNode.apply_box(self.node, *poses[b.SCENE_FRAME], boxes, others)
         self.node.pregrasp_candidates.return_value = []
-        b.BoxNode.plan_box_pick(self.node, {}, self.node.box_collision, [])
+        b.BoxNode.plan_box_pick(self.node, {}, [])
         pregrasp = self.node.pregrasp_candidates.call_args.args[1]
         for arm, (_, _, frame, side) in zip(("left", "right"), b.ARMS):
             _, box = self.node.marker_and_box(transforms[arm] @ b.pose_matrix(marker))
@@ -764,7 +791,7 @@ class RetreatTests(unittest.TestCase):
                     node.retreat_candidates.return_value = [tr]
                     events = []
 
-                    def plan(current, collision, moves):
+                    def plan(current, moves):
                         self.assertIs(moves, cached)
                         lines = node.plan_box_transfers(current, grasp, moves)
                         retreat = node.retreat_candidates.call_args.args[1]
@@ -777,13 +804,14 @@ class RetreatTests(unittest.TestCase):
                         events.append("planned")
                         return [("ready", tr, current, None), ("approach", tr, current, None), *lines]
 
+                    node.apply_scene.reset_mock()
                     node.plan_box_pick.side_effect = plan
                     node.command_claw.side_effect = events.append
                     node.wait_for_claw.side_effect = lambda value: events.append(value) or True
                     node.execute_trajectory.side_effect = lambda tr, label, start: events.append(label) or True
                     with patch.object(b, "retreat_peaks", return_value=([], [])), patch("builtins.print"):
                         stages = b.BoxNode._pick_box(node, None, release)
-                    node.remove_box_collisions.assert_called_once_with(node.scene_boxes)
+                    node.apply_scene.assert_not_called()
                     self.assertEqual(len(stages), 6 if difference == 0 else 7)
                     retreat_index = 4 if difference < 0 else 3
                     self.assertIn("后退", stages[retreat_index][0])

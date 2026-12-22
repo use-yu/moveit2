@@ -193,7 +193,7 @@ PLAN_FRAME = "r_base_link"
 PLANNER_ID = "RRTConnect"
 PLAN_TIME_SEC = 10.0
 #ik
-IK_TIMEOUT_SEC = 0.005
+IK_TIMEOUT_SEC = 0.100  # 所有 /compute_ik 请求的单次逆解超时（秒）
 SVC_COMPUTE_IK = "compute_ik"
 SVC_CARTESIAN_PATH = "compute_cartesian_path"
 ARM_SPEED_SCALE = 0.7  # 抱箱和返程共用，后退速度和加速度上限均按此比例缩放
@@ -269,7 +269,7 @@ FORWARD_CLOSE_M = 0.080   # 每臂内收、外张距离
 FORWARD_PRELIFT_M = 0.050  # 输入 10、11 内收后先抬高 5 cm 再合爪
 FORWARD_DROP_M = 0.050
 FORWARD_STACK_BOTTOM_Z_M = 0.429  # 第一层箱底高度（m），不随松爪高度调整
-FORWARD_PANEL_THICKNESS_M = 0.050  # 预备位规划时模拟左右箱壁的板厚（m）
+FORWARD_PANEL_THICKNESS_M = 0.040  # 预备位规划时模拟左右箱壁的板厚（m）
 FORWARD_STACK_LAYERS = {"10": 2, "11": 1}
 PANEL_COMMANDS = {"12": "10", "13": "11"}
 
@@ -2019,7 +2019,7 @@ class BoxNode(Node):
                     return False
         return True
 
-    def fixed_pregrasp_candidates(self, current, pregrasp, arm_seed):
+    def fixed_pregrasp_candidates(self, current, pregrasp, arm_seed, *, ik_timeout=IK_TIMEOUT_SEC):
         """每种模式只求一次，纯臂保持实测躯干，联动从零位开始求解。"""
         (left_group, left_link, left_frame, _), (right_group, right_link, right_frame, _) = ARMS
         for group, lead, names in (
@@ -2029,7 +2029,8 @@ class BoxNode(Node):
             seed = {**current, **arm_seed}
             if lead == "left_body":
                 seed.update(dict.fromkeys(TORSO_JOINTS, 0.0))
-            left = self._solve_ik(lead, left_link, pregrasp[left_frame], seed, plan_frame=SCENE_FRAME)
+            left = self._solve_ik(lead, left_link, pregrasp[left_frame], seed,
+                                  timeout=ik_timeout, plan_frame=SCENE_FRAME)
             if left is None or not all(name in left for name in names[:-6]):
                 self.get_logger().warning(f"{group} 固定初值左臂 IK 失败")
                 continue
@@ -2037,7 +2038,7 @@ class BoxNode(Node):
             # 右臂沿用指定初值，联动时跟随左臂求出的腰部和升降。
             right_seed = {**seed, **target} if lead == "left_body" else seed
             right = self._solve_ik(right_group, right_link, pregrasp[right_frame], right_seed,
-                                   plan_frame=SCENE_FRAME)
+                                   timeout=ik_timeout, plan_frame=SCENE_FRAME)
             if right is None or not all(name in right for name in ARM_JOINTS[6:]):
                 self.get_logger().warning(f"{group} 固定初值右臂 IK 失败")
                 continue
@@ -2175,6 +2176,8 @@ class BoxNode(Node):
                 (0.0, side * PREGRASP_OUTSIDE_M, 0.0)))
             for _, _, frame, side in ARMS
         }
+        # 输入 2、4、6、14 仅在预备位的 MoveGroup 请求中加入输入 12 的双层侧板。
+        pregrasp_obstacles = (*self.pick_obstacles, *forward_side_panels(PANEL_COMMANDS["12"]))
         cache = {}
         for group, names, target, label in self.pregrasp_candidates(current, pregrasp):
             # 首次开始直线规划时按 ID 批量移除，后续候选和实际执行沿用该场景。
@@ -2191,7 +2194,7 @@ class BoxNode(Node):
                 continue
             log.info(f"[unload] {label}：左右直线和同步碰撞检查均通过，已缓存同步轨迹")
             started = monotonic()
-            preparation = self.plan_joint_motion(current, target, group, names, obstacles=self.pick_obstacles)
+            preparation = self.plan_joint_motion(current, target, group, names, obstacles=pregrasp_obstacles)
             used_ms = (monotonic() - started) * 1000
             log.info(f"[unload] {label}: {used_ms:.1f} ms "
                      f"({'planned' if preparation is not None else 'failed'})")
