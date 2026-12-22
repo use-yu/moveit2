@@ -13,12 +13,13 @@
 仿真（请先启动 MoveIt 仿真环境，--sim 仅替换视觉数据，仍会执行运动）：
   python3 box.py --sim --interactive
 
-菜单：1 腰部和升降归零后识别，5 腰部归零、升降到 0.15 m 后识别。
+菜单：1 头部 45°、腰部和升降归零后识别，5 头部 45°、腰部归零、升降到 0.15 m 后识别。
 2 规划并执行抱箱，3 添加桌板，4 按高位松爪高度规划并执行抱箱，0 清除障碍物，q 退出。
-6 用固定 IK 初值规划并执行抱箱，只尝试纯双臂和左臂主导联动。
+2、4 放箱后双臂张开即结束。6 用固定 IK 初值抱箱，保留底盘横移和返程。
 7 单次底盘相对移动，输入方向和正数（平移默认米，可写 cm，旋转用度），回车直接发送。
 8 以 AprilTag 的 -Y 轴对齐，9 以 /aruco_poses 中 22、23 号 ArUco 的 -X 轴对齐。
 两者均先旋转再横移、前后移动。9 始终订阅实际话题，--sim 也会发布速度。
+10、11 按基坐标系固定点向前搬箱，起始高度分别为 0.983 m 和 0.688 m，无需视觉识别。
 --interactive 会在识别位运动、抱箱、底盘移动和返程动作前等待回车确认。
 
 输入 1 或 5 后，在另一终端查看标签坐标（仿真使用 aruco_1）：
@@ -97,6 +98,11 @@ CAMERA_FRAME = "camera_color_optical_frame"
 CALIBRATION_FILE = Path(__file__).resolve().parent / "camera" / "g01_accuracy_calibration.json"
 HEAD_LINK = "head"
 HEAD_JOINT = "head_joint"
+HEAD_COMMAND_TOPIC = "/camera_motor_control/position"
+HEAD_FEEDBACK_TOPIC = "/driver_report/camera_motor_info"
+RECOGNITION_HEAD_RAD = math.radians(45.0)  # 输入 1 和 5 的头部目标角
+HEAD_TOLERANCE_RAD = 0.005
+HEAD_WAIT_SEC = 10.0  # 腰部和升降到位后等待头部反馈的最长时间
 SCENE_FRAME = "moveit_base_link"
 TARGET_FRAMES = (SCENE_FRAME, "SJ", "YB")
 BOX_ID = "aruco_box"
@@ -244,6 +250,20 @@ RELEASE_Z_M = 1.104 - 0.379       # 输入 2
 HIGH_RELEASE_Z_M = 1.104 - 0.084  # 输入 4
 POST_RELEASE_LOWER_M = 0.037
 SPREAD_M = 0.08
+
+# 输入 10、11 共用此参数，调整后两种模式的抬升终点和放箱高度同步增减。
+FORWARD_HEIGHT_M = 0.747  # m
+FORWARD_Z_PRESETS = {  # 起始 Z、参数为 0.747 m 时的抬升终点 Z（m）
+    "10": (0.983, 1.105),
+    "11": (0.688, 1.398),
+}
+FORWARD_START_X_M = 0.266
+FORWARD_END_X_M = 0.766
+FORWARD_OPEN_Y_M = 0.346  # 左臂取正，右臂取负
+FORWARD_CLOSE_M = 0.080   # 每臂内收、外张距离
+FORWARD_PRELIFT_M = 0.037
+FORWARD_DROP_M = 0.050
+
 CARTESIAN_STEP_M = CART_EEF_STEP
 COLLISION_CHECK_STEP_RAD = 0.025
 COLLISION_CHECK_STEP_M = 0.005
@@ -394,6 +414,32 @@ def robot_state(joints):
 
 def point_time_ns(point):
     return point.time_from_start.sec * 1_000_000_000 + point.time_from_start.nanosec
+
+
+def forward_box_targets(command):
+    """返回预备位和六段绝对 TCP 目标，重规划时仍以基坐标系固定点为准。"""
+    start_z, nominal_z = FORWARD_Z_PRESETS[command]
+    lift_z = nominal_z + (FORWARD_HEIGHT_M - 0.747)
+    prelift_z = start_z + FORWARD_PRELIFT_M
+    if not isfinite(lift_z) or lift_z <= prelift_z:
+        raise ValueError(f"输入 {command} 的抬升终点必须高于预抬高度 {prelift_z:.3f} m")
+
+    def pair(x, y, z):
+        return {frame: make_pose((x, -side * y, z), LEVEL_ROTATION)
+                for _, _, frame, side in ARMS}
+
+    x0, x1 = FORWARD_START_X_M, FORWARD_END_X_M
+    opened = FORWARD_OPEN_Y_M
+    closed = opened - FORWARD_CLOSE_M
+    end_z = lift_z - FORWARD_DROP_M
+    return pair(x0, opened, start_z), (
+        (f"双臂各内收 {FORWARD_CLOSE_M*100:g} cm", pair(x0, closed, start_z)),
+        (f"双臂抬高 {FORWARD_PRELIFT_M*100:g} cm 后合爪", pair(x0, closed, prelift_z)),
+        (f"双臂抬升至 Z={lift_z:.3f} m", pair(x0, closed, lift_z)),
+        (f"双臂前移至 X={x1:.3f} m 后松爪", pair(x1, closed, lift_z)),
+        (f"双臂下降 {FORWARD_DROP_M*100:g} cm", pair(x1, closed, end_z)),
+        (f"双臂各张开 {FORWARD_CLOSE_M*100:g} cm", pair(x1, opened, end_z)),
+    )
 
 
 def trajectory_state(start, trajectory, point_index):
@@ -961,6 +1007,7 @@ class BoxNode(Node):
         self.validity_client = self.create_client(GetStateValidity, "check_state_validity")
         self.fk_client = self.create_client(GetPositionFK, "compute_fk")
         self.execution_client = ActionClient(self, ExecuteTrajectory, "execute_trajectory")
+        self.head_publisher = self.create_publisher(Float32, HEAD_COMMAND_TOPIC, 10)
         self.claw_publisher = self.create_publisher(Float32, CLAW_TOPIC, 10)
         self.mobile_speed_publisher = self.create_publisher(Twist, MOBILE_SPEED_TOPIC, 10)
         self.manual_move_publisher = self.create_publisher(String, MANUAL_MOVE_TOPIC, 1)
@@ -1093,12 +1140,46 @@ class BoxNode(Node):
             return
         return self.box_poses(detections, joints)
 
-    def add_box(self, lift_m=0.0, confirm=None):
+    def wait_for_head(self, target):
+        """腰部、升降到位后只接收新的头部电机反馈。"""
+        from pkg_msg_define.msg import MotorRuntimeInfo
+
+        position = None
+
+        def on_head(msg):
+            nonlocal position
+            position = msg.position
+
+        subscription = self.create_subscription(
+            MotorRuntimeInfo, HEAD_FEEDBACK_TOPIC, on_head, qos_profile_sensor_data)
+        try:
+            deadline = monotonic() + HEAD_WAIT_SEC
+            while rclpy.ok() and (remaining := deadline - monotonic()) > 0:
+                rclpy.spin_once(self, timeout_sec=remaining)
+                if position is not None and isfinite(position) and abs(position - target) <= HEAD_TOLERANCE_RAD:
+                    self.get_logger().info(f"头部已到位，实测 {position:.6f} rad")
+                    return True
+            self.get_logger().error(f"头部未到位，目标 {target:.6f} rad，最后反馈 {position}，停止识别")
+            return False
+        finally:
+            self.destroy_subscription(subscription)
+
+    def add_box(self, lift_m=0.0, confirm=None, *, head_target=None):
         if not self.scene_client.wait_for_service(timeout_sec=TIMEOUT_SEC):
             self.get_logger().error("MoveIt 的 apply_planning_scene 服务不可用")
             return
 
+        if head_target is not None and not self.sim:
+            if confirm is not None and not confirm(
+                    f"按回车将头部转至 {math.degrees(head_target):g}°、腰部归零、升降至 {lift_m:g} m，输入 q 取消："):
+                return
+            confirm = None  # 已一起确认头部和躯干运动
+            self.head_publisher.publish(Float32(data=head_target))
+            self.get_logger().info(f"已向 {HEAD_COMMAND_TOPIC} 发送头部目标 {head_target:.6f} rad")
+
         if not self.move_to_recognition(lift_m, confirm):
+            return
+        if head_target is not None and not self.sim and not self.wait_for_head(head_target):
             return
 
         result = self.detect_box_poses()
@@ -1989,7 +2070,8 @@ class BoxNode(Node):
             targets = retreat.poses(1.0)
             candidates = self.retreat_candidates(start, retreat)
         else:
-            targets = {
+            # 固定点搬箱直接给出两臂绝对目标，视觉抱箱使用相对位移。
+            targets = offsets if isinstance(offsets, Mapping) else {
                 frame: shifted_pose(starts[frame], offset)
                 for (_, _, frame, _), offset in zip(ARMS, offsets)
             }
@@ -2398,11 +2480,87 @@ class BoxNode(Node):
                 if not self.wait_for_claw(value):
                     return
 
-    def pick_box(self, confirm=None, release_z_m=RELEASE_Z_M, *, fixed_seed=False):
+    def plan_forward_box(self, current, ready, moves):
+        # 已在预备位时可直接内收，避免先绕行到另一组 IK 构型。
+        if self.check_pregrasp_endpoint(current, ready, "当前位姿"):
+            lines = self.plan_box_transfers(current, ready, moves)
+            if lines is not None:
+                return None, lines
+        for group, names, target, label in self.pregrasp_candidates(current, ready):
+            preparation = self.plan_joint_motion(current, target, group, names)
+            if preparation is None or not self.validate_path(preparation, current):
+                continue
+            endpoint = trajectory_state(current, preparation, -1)
+            if not self.check_pregrasp_endpoint(endpoint, ready, label):
+                continue
+            lines = self.plan_box_transfers(endpoint, ready, moves)
+            if lines is not None:
+                return preparation, lines
+        return None
+
+    def forward_box(self, command, confirm=None):
+        log = self.get_logger()
+        try:
+            ready, moves = forward_box_targets(command)
+        except ValueError as error:
+            log.error(str(error))
+            return
+        current = self.read_joints()
+        if current is None:
+            return
+        started = monotonic()
+        plan = self.plan_forward_box(current, ready, moves)
+        log.info(f"输入 {command} 向前搬箱求解时间 {monotonic() - started:.3f} s")
+        if plan is None:
+            log.error("向前搬箱未找到通过碰撞和同步检查的完整路径，停止执行")
+            return
+        if not self.execution_client.wait_for_server(timeout_sec=TIMEOUT_SEC):
+            log.error("execute_trajectory 动作服务不可用")
+            return
+        preparation, stages = plan
+        if preparation is not None:
+            label = f"移动到输入 {command} 的双臂预备位"
+            if confirm is not None and not confirm(f"按回车{label}，输入 q 退出："):
+                return
+            actual = self.read_joints()
+            expected = trajectory_state(current, preparation, 0)
+            if actual is None or any(abs(actual[name] - value) > (0.005 if name in LINEAR_JOINTS else 0.02)
+                                     for name, value in expected.items()):
+                log.error("实际关节状态与预备位轨迹起点不一致")
+                return
+            if not self.execute_trajectory(preparation, label, current):
+                return
+
+        # 内收后先抬高再合爪，前移结束先松爪再下降。
+        claw_after = {1: CLAW_CLOSED, 3: CLAW_OPEN}
+        for index, (label, _) in enumerate(moves):
+            if confirm is not None and not confirm(f"按回车{label}，输入 q 退出："):
+                return
+            actual = self.read_joints()
+            if actual is None:
+                return
+            stages = self.prepare_transfer_for_execution(stages, actual, moves[index:])
+            if stages is None:
+                return
+            _, trajectory, start, _ = stages[0]
+            if not self.execute_trajectory(trajectory, label, start):
+                return
+            if index in claw_after and not self.wait_for_claw(claw_after[index]):
+                return
+            stages = stages[1:]
+        log.info("向前搬箱完成，双臂已张开")
+
+    def pick_box(self, confirm=None, release_z_m=RELEASE_Z_M, *, fixed_seed=False, return_after=False):
         # 执行时可能从实测位姿重新规划，整个动作期间沿用同一模式。
         self.fixed_seed = fixed_seed
         try:
-            return self._pick_box(confirm, release_z_m)
+            stages = self._pick_box(confirm, release_z_m)
+            if stages is None or not return_after:
+                return
+            if confirm is not None and not confirm(f"按回车移动底盘 {MOBILE_SPEED_DURATION_SEC:g} 秒，输入 q 退出："):
+                return
+            if self.move_mobile_after_placement():
+                self.return_box(stages, confirm)
         finally:
             self.fixed_seed = False
 
@@ -2487,10 +2645,7 @@ class BoxNode(Node):
             if index in (2, 4) and not self.wait_for_claw(CLAW_CLOSED if index == 2 else CLAW_OPEN):
                 return
 
-        if confirm is not None and not confirm(f"按回车移动底盘 {MOBILE_SPEED_DURATION_SEC:g} 秒，输入 q 退出："):
-            return
-        if self.move_mobile_after_placement():
-            self.return_box(stages, confirm)
+        return stages
 
     def add_table(self):
         if not self.scene_client.wait_for_service(timeout_sec=TIMEOUT_SEC):
@@ -2604,10 +2759,11 @@ def main():
     confirm_motion = confirm if options.interactive else None
     try:
         while rclpy.ok():
-            print("输入 1 腰部和升降归零后识别，2 规划抱箱，3 添加桌板，4 规划抱箱（高位松爪），5 腰部归零、升降至 0.15 m 后识别，6 固定初值规划并执行抱箱，7 底盘相对移动，8 AprilTag 对齐底盘，9 ArUco 对齐底盘，0 清除，q 退出：", end="", flush=True)
+            print("输入 1 头部 45°、腰部和升降归零后识别，2 规划抱箱，3 添加桌板，4 规划抱箱（高位松爪），5 头部 45°、腰部归零、升降至 0.15 m 后识别，6 固定初值规划并执行抱箱，7 底盘相对移动，8 AprilTag 对齐底盘，9 ArUco 对齐底盘，10/11 向前搬箱（起始高度 0.983/0.688 m），0 清除，q 退出：", end="", flush=True)
             command = read_command()
             if command in RECOGNITION_LIFT_M:
-                node.add_box(RECOGNITION_LIFT_M[command], confirm_motion)
+                node.add_box(RECOGNITION_LIFT_M[command], confirm_motion,
+                             head_target=RECOGNITION_HEAD_RAD)
             elif command == "2":
                 node.pick_box(confirm_motion)
             elif command == "3":
@@ -2615,7 +2771,7 @@ def main():
             elif command == "4":
                 node.pick_box(confirm_motion, release_z_m=HIGH_RELEASE_Z_M)
             elif command == "6":
-                node.pick_box(confirm_motion, fixed_seed=True)
+                node.pick_box(confirm_motion, fixed_seed=True, return_after=True)
             elif command == "7":
                 print("前/后/左/右 + 距离（默认米），逆时针/顺时针 + 角度（度）。"
                       "例如 前 10cm、左 0.1、顺时针 90，回车发送，q 返回：", end="", flush=True)
@@ -2626,6 +2782,8 @@ def main():
                 node.align_mobile(confirm_motion)
             elif command == "9":
                 node.align_mobile(confirm_motion, aruco=True)
+            elif command in FORWARD_Z_PRESETS:
+                node.forward_box(command, confirm_motion)
             elif command == "0":
                 node.clear_scene()
             elif command == "q":

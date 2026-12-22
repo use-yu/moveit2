@@ -9,6 +9,73 @@ from scipy.spatial.transform import Rotation
 import box as b
 
 
+class ForwardBoxTests(unittest.TestCase):
+    def test_absolute_targets_and_height_adjustment(self):
+        for command, start, height in (("10", .983, 1.105), ("11", .688, 1.398)):
+            for delta in (-.02, 0., .03):
+                with patch.object(b, "FORWARD_HEIGHT_M", .747 + delta):
+                    ready, moves = b.forward_box_targets(command)
+                top = height + delta
+                expected = [
+                    (.266, .346, start), (.266, .266, start), (.266, .266, start + .037),
+                    (.266, .266, top), (.766, .266, top), (.766, .266, top - .05),
+                    (.766, .346, top - .05),
+                ]
+                for pair, (x, y, z) in zip([ready, *[m[1] for m in moves]], expected, strict=True):
+                    for frame, sign in (("l_box_grasp", 1), ("r_box_grasp", -1)):
+                        np.testing.assert_allclose(b.position_xyz(pair[frame]), [x, sign*y, z])
+                        np.testing.assert_allclose(b.pose_rotation(pair[frame]).as_matrix(),
+                                                   b.LEVEL_ROTATION.as_matrix(), atol=1e-12)
+
+    def test_forward_sequence(self):
+        for command in ("10", "11"):
+            node = Mock()
+            current = dict.fromkeys(b.ARM_JOINTS, 0.)
+            node.read_joints.return_value = current
+            node.check_pregrasp_endpoint.side_effect = [False, True]
+            node.pregrasp_candidates.return_value = [("dual_arm", b.ARM_JOINTS, current, "test")]
+            def trajectory():
+                tr = b.RobotTrajectory()
+                tr.joint_trajectory.joint_names = list(current)
+                tr.joint_trajectory.points = [b.JointTrajectoryPoint(positions=list(current.values()))]
+                return tr
+            node.plan_joint_motion.return_value = trajectory()
+            node.cartesian_candidates.side_effect = lambda *args, **kwargs: [trajectory()]
+            for method in ("plan_forward_box", "plan_box_transfers", "prepare_transfer_for_execution"):
+                getattr(node, method).side_effect = getattr(b.BoxNode, method).__get__(node)
+            events = []
+            node.execute_trajectory.side_effect = lambda tr, label, start: events.append(label) or True
+            node.wait_for_claw.side_effect = lambda value: events.append(value) or True
+            b.BoxNode.forward_box(node, command)
+            labels = [label for label, _ in b.forward_box_targets(command)[1]]
+            self.assertEqual(events[1:], [*labels[:2], b.CLAW_CLOSED, *labels[2:4], b.CLAW_OPEN, *labels[4:]])
+            self.assertEqual(node.cartesian_candidates.call_count, 6)
+            for call in node.cartesian_candidates.call_args_list:
+                self.assertTrue(call.kwargs["synchronized"])
+            node.move_mobile_after_placement.assert_not_called()
+            node.return_box.assert_not_called()
+
+    def test_no_execution_after_plan_failure(self):
+        node = Mock()
+        node.plan_forward_box.return_value = None
+        b.BoxNode.forward_box(node, "11")
+        node.execute_trajectory.assert_not_called()
+        node.wait_for_claw.assert_not_called()
+
+    def test_only_six_returns_after_placement(self):
+        from io import StringIO
+        pick = b.BoxNode.pick_box
+        with patch.object(b, "BoxNode") as cls, patch.object(b, "rclpy"), patch("builtins.print"), \
+                patch("sys.argv", ["box.py"]), patch("sys.stdin", StringIO("2\n4\n6\n10\n11\nq\n")):
+            node = cls.return_value
+            node.pick_box.side_effect = pick.__get__(node)
+            b.main()
+        self.assertEqual(node._pick_box.call_count, 3)
+        node.move_mobile_after_placement.assert_called_once_with()
+        node.return_box.assert_called_once_with(node._pick_box.return_value, None)
+        self.assertEqual([c.args[0] for c in node.forward_box.call_args_list], ["10", "11"])
+
+
 class AlignmentTests(unittest.TestCase):
     def test_rotation_and_new_base_coordinates(self):
         for angle in (-0.5, 0., 0.3):
@@ -237,13 +304,55 @@ class RecognitionTests(unittest.TestCase):
                 node.read_joints.side_effect = [self.start, target]
                 def sample(*args):
                     node.execute_trajectory.assert_called_once()
+                    node.wait_for_head.assert_called_once_with(np.pi / 4)
                     self.assertEqual(node.read_joints.call_count, 2)
                     return {}
                 detect.side_effect = sample
-                b.BoxNode.add_box(node, b.RECOGNITION_LIFT_M[command])
+                b.BoxNode.add_box(node, b.RECOGNITION_LIFT_M[command], head_target=b.RECOGNITION_HEAD_RAD)
+                node.head_publisher.publish.assert_called_once_with(b.Float32(data=np.pi / 4))
                 node.plan_joint_motion.assert_called_once_with(self.start, target, "body", b.TORSO_JOINTS)
                 node.validate_path.assert_called_once()
                 detect.assert_called_once()
+
+    def test_head_command_before_body_and_feedback_before_detection(self):
+        node = self.node
+        target = np.pi / 4
+        node.read_joints.side_effect = [self.start, {"body_joint1": 0., "body_joint2": 0.}]
+        node.wait_for_head.side_effect = lambda angle: b.BoxNode.wait_for_head(node, angle)
+        feedback = iter([0.1, target])
+
+        def tick(node, timeout_sec):
+            node.execute_trajectory.assert_called_once()
+            node.detect_box_poses.assert_not_called()
+            args = node.create_subscription.call_args.args
+            self.assertEqual(args[1], "/driver_report/camera_motor_info")
+            args[2](SimpleNamespace(position=next(feedback)))
+
+        def plan(*args):
+            node.head_publisher.publish.assert_called_once_with(b.Float32(data=target))
+            return Mock()
+
+        node.plan_joint_motion.side_effect = plan
+        confirm = Mock(return_value=True)
+        with patch.object(b.rclpy, "ok", return_value=True), patch.object(b.rclpy, "spin_once", side_effect=tick) as spin, \
+                patch.object(b, "read_marker_poses", return_value={}) as detect:
+            b.BoxNode.add_box(node, confirm=confirm, head_target=b.RECOGNITION_HEAD_RAD)
+        confirm.assert_called_once()
+        self.assertEqual(spin.call_count, 2)
+        node.destroy_subscription.assert_called_once()
+        detect.assert_called_once()
+
+    def test_head_cancel_and_timeout_skip_detection(self):
+        node = self.node
+        b.BoxNode.add_box(node, confirm=lambda _: False, head_target=b.RECOGNITION_HEAD_RAD)
+        node.head_publisher.publish.assert_not_called()
+        node.move_to_recognition.assert_not_called()
+        node.read_joints.return_value = {"body_joint1": 0., "body_joint2": 0.}
+        node.wait_for_head.side_effect = lambda angle: b.BoxNode.wait_for_head(node, angle)
+        with patch.object(b.rclpy, "ok", return_value=True), patch.object(b, "HEAD_WAIT_SEC", 0.):
+            b.BoxNode.add_box(node, head_target=b.RECOGNITION_HEAD_RAD)
+        node.wait_for_head.assert_called_once()
+        node.detect_box_poses.assert_not_called()
 
     def test_already_at_target(self):
         self.node.read_joints.return_value = {"body_joint1": .15, "body_joint2": 0.}
