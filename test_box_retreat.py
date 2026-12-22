@@ -367,11 +367,13 @@ class FixedSeedTests(unittest.TestCase):
     def test_failure_reports_duration_and_resets_mode(self):
         node = Mock()
         node._pick_box.side_effect = lambda *args: b.BoxNode._pick_box(node, *args)
+        node.box_transfer_moves.return_value = b.pick_transfer_moves(.8, b.RELEASE_Z_M)
         node.plan_box_pick.return_value = None
         with patch.object(b, "monotonic", side_effect=[1., 2.25]), patch("builtins.print") as output:
             b.BoxNode.pick_box(node, fixed_seed=True)
         output.assert_called_once_with("抱箱规划失败，总求解时间 1.250 s", flush=True)
         self.assertFalse(node.fixed_seed)
+        node.command_claw.assert_not_called()
         node.execute_trajectory.assert_not_called()
 
 
@@ -712,36 +714,97 @@ class RetreatTests(unittest.TestCase):
             expected[:3, 3] += expected[:3, 1] * side * .08
             np.testing.assert_allclose(b.pose_matrix(pregrasp[frame]), expected, atol=1e-12)
 
+    def test_pick_plans_height_adjustment_before_execution(self):
+        for release in (b.RELEASE_Z_M, b.HIGH_RELEASE_Z_M):
+            for difference in (-.08, 0., .08):
+                with self.subTest(release=release, difference=difference):
+                    node = Mock(tag_frame="tag")
+                    low = release + difference - .05
+                    grasp = {frame: b.make_pose([.6, -side*.266, low + (side + 1)*.01], b.LEVEL_ROTATION)
+                             for _, _, frame, side in b.ARMS}
+                    boxes = {frame: b.shifted_pose(pose, -b.LEVEL_ROTATION.apply(b.GRASP_OFFSETS[frame]))
+                             for frame, pose in grasp.items()}
+                    node.scene_boxes = {}
+                    marker = next(iter(grasp.values()))
+                    self.assertTrue(b.BoxNode.apply_box(node, marker, marker, boxes, {}))
+                    cached = node.pick_moves[release]
+                    node.plan_box_pick.assert_not_called()
+                    node.box_transfer_moves.side_effect = b.BoxNode.box_transfer_moves.__get__(node)
+                    node.plan_box_transfers.side_effect = b.BoxNode.plan_box_transfers.__get__(node)
+                    node.read_joints.return_value = {}
+                    tr = b.RobotTrajectory()
+                    tr.joint_trajectory.points = [b.JointTrajectoryPoint()]
+                    node.cartesian_candidates.return_value = [tr]
+                    node.retreat_candidates.return_value = [tr]
+                    events = []
+
+                    def plan(current, collision, moves):
+                        self.assertIs(moves, cached)
+                        lines = node.plan_box_transfers(current, grasp, moves)
+                        retreat = node.retreat_candidates.call_args.args[1]
+                        node.tcp_poses.return_value = retreat.poses(1.)
+                        self.assertAlmostEqual(retreat.end[2], release + max(0., difference))
+                        self.assertAlmostEqual(min(p.position.z for p in lines[0][3][1].values()), low + .05)
+                        for stage, z in zip(lines[-3:], (release, release - .05, release - .05)):
+                            for pose in stage[3][1].values():
+                                self.assertAlmostEqual(pose.position.z, z)
+                        events.append("planned")
+                        return [("ready", tr, current, None), ("approach", tr, current, None), *lines]
+
+                    node.plan_box_pick.side_effect = plan
+                    node.command_claw.side_effect = events.append
+                    node.wait_for_claw.side_effect = lambda value: events.append(value) or True
+                    node.execute_trajectory.side_effect = lambda tr, label, start: events.append(label) or True
+                    with patch.object(b, "retreat_peaks", return_value=([], [])), patch("builtins.print"):
+                        stages = b.BoxNode._pick_box(node, None, release)
+                    self.assertEqual(len(stages), 6 if difference == 0 else 7)
+                    retreat_index = 4 if difference < 0 else 3
+                    self.assertIn("后退", stages[retreat_index][0])
+                    if difference < 0:
+                        self.assertIn("补抬", stages[3][0])
+                    if difference > 0:
+                        self.assertIn("下降", stages[4][0])
+                    labels = [stage[0] for stage in stages]
+                    self.assertEqual(events, ["planned", b.CLAW_OPEN, *labels[:3], b.CLAW_CLOSED,
+                                              *labels[3:-2], b.CLAW_OPEN, *labels[-2:]])
+                    node.prepare_transfer_for_execution.assert_not_called()
+
     def test_placement_distance_and_fixed_release_moves(self):
         moves = b.BoxNode.box_transfer_moves(self.node)
-        self.assertEqual(moves[3][1], ((0., 0., -.037),) * 2)
+        self.assertEqual(moves[3][1], ((0., 0., -.050),) * 2)
         self.assertEqual(moves[4][1], ((0., .08, 0.), (0., -.08, 0.)))
-        self.node.cartesian_candidates.return_value = []
-        for left, right, distance in [(1.104, 1.11, .379), (1.10, 1.054, .329), (1.154, 1.154, .429)]:
-            for pose, z in zip(self.starts.values(), (left, right)):
-                pose.position.z = z
-            b.BoxNode.plan_box_transfers(self.node, {}, self.starts, moves[2:])
-            targets = self.node.cartesian_candidates.call_args.args[2]
-            for frame, pose in targets.items():
-                self.assertAlmostEqual(self.starts[frame].position.z - pose.position.z, distance)
-            self.assertAlmostEqual(min(p.position.z for p in targets.values()), .725)
-        self.node.cartesian_candidates.reset_mock()
-        self.starts["l_box_grasp"].position.z = .72
-        self.assertIsNone(b.BoxNode.plan_box_transfers(self.node, {}, self.starts, moves[2:]))
-        self.node.cartesian_candidates.assert_not_called()
+        for left, right, distance in [(1.104, 1.11, .366), (1.10, 1.054, .316), (1.154, 1.154, .416)]:
+            moves = b.pick_transfer_moves(min(left, right), b.RELEASE_Z_M)
+            self.assertIsNone(moves[1][1])
+            for offset in moves[2][1]:
+                self.assertAlmostEqual(offset[2], -distance)
+        moves = b.pick_transfer_moves(.72, b.RELEASE_Z_M)
+        self.assertAlmostEqual(moves[1][1][0][2], .018)
+        self.assertIsNone(moves[2][1])
+
+    def test_recognition_selects_both_routes_before_ik(self):
+        node = self.node
+        marker = node.frame_poses[node.tag_frame]
+        boxes = {frame: b.make_pose([.6, 0., .85 - b.GRASP_OFFSETS[frame][0]], b.LEVEL_ROTATION)
+                 for _, _, frame, _ in b.ARMS}
+        self.assertTrue(b.BoxNode.apply_box(node, marker, marker, boxes, {}))
+        node._solve_ik.assert_not_called()
+        node.plan_box_transfers.assert_not_called()
+        low = node.pick_moves[b.RELEASE_Z_M]
+        high = node.pick_moves[b.HIGH_RELEASE_Z_M]
+        self.assertIsNone(low[1][1])
+        self.assertAlmostEqual(low[2][1][0][2], -.162)
+        self.assertAlmostEqual(high[1][1][0][2], .133)
+        self.assertIsNone(high[2][1])
+        self.assertEqual(low[3:], high[3:])
 
     def test_high_release_only_changes_descent(self):
-        high = b.BoxNode.box_transfer_moves(self.node, b.HIGH_RELEASE_Z_M)
-        normal = b.BoxNode.box_transfer_moves(self.node)
+        high = b.pick_transfer_moves(1.104, b.HIGH_RELEASE_Z_M)
+        normal = b.pick_transfer_moves(1.104, b.RELEASE_Z_M)
         self.assertEqual(high[:2] + high[3:], normal[:2] + normal[3:])
-        self.node.cartesian_candidates.return_value = []
-        for pose, z in zip(self.starts.values(), (1.104, 1.110)):
-            pose.position.z = z
-        for moves, distance in ((high, .084), (normal, .379)):
-            b.BoxNode.plan_box_transfers(self.node, {}, self.starts, moves[2:])
-            targets = self.node.cartesian_candidates.call_args.args[2]
-            for frame, pose in targets.items():
-                self.assertAlmostEqual(self.starts[frame].position.z - pose.position.z, distance)
+        for moves, distance, end_z in ((high, .071, .983), (normal, .366, .688)):
+            self.assertAlmostEqual(moves[2][1][0][2], -distance)
+            self.assertAlmostEqual(1.104 - distance + moves[3][1][0][2], end_z)
 
     def test_level_target_and_rigid_motion(self):
         heights = [p.position.z for p in self.starts.values()]

@@ -52,7 +52,6 @@ import argparse
 import bisect
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
-from dataclasses import dataclass
 import json
 import math
 from math import ceil, isfinite
@@ -252,9 +251,9 @@ ALIGN_STEER_SPEED = 0.001   # 每段运动前发送一次转轮预指令（平�
 ALIGN_STEER_WAIT_SEC = 2.5  # 预指令发出后等待车轮转向的时间（s）
 
 # 较低 TCP 的松爪目标高度，松爪后的动作固定。
-RELEASE_Z_M = 1.104 - 0.379       # 输入 2、6
-HIGH_RELEASE_Z_M = 1.104 - 0.084  # 输入 4、14
-POST_RELEASE_LOWER_M = 0.037
+RELEASE_Z_M = 0.738       # 输入 2、6 低位松爪高度（m）
+HIGH_RELEASE_Z_M = 1.033  # 输入 4、14 高位松爪高度（m）
+POST_RELEASE_LOWER_M = 0.050  # 松爪后双臂再下降 5 cm
 SPREAD_M = 0.08
 
 # 输入 10、11 共用此参数，调整后两种模式的抬升终点和放箱高度同步增减。
@@ -269,6 +268,7 @@ FORWARD_OPEN_Y_M = 0.346  # 左臂取正，右臂取负
 FORWARD_CLOSE_M = 0.080   # 每臂内收、外张距离
 FORWARD_PRELIFT_M = 0.050  # 输入 10、11 内收后先抬高 5 cm 再合爪
 FORWARD_DROP_M = 0.050
+FORWARD_STACK_BOTTOM_Z_M = 0.429  # 第一层箱底高度（m），不随松爪高度调整
 FORWARD_PANEL_THICKNESS_M = 0.050  # 预备位规划时模拟左右箱壁的板厚（m）
 FORWARD_STACK_LAYERS = {"10": 2, "11": 1}
 PANEL_COMMANDS = {"12": "10", "13": "11"}
@@ -318,13 +318,25 @@ def pose_matrix(pose):
     return matrix
 
 
-@dataclass(frozen=True)
-class LowerToHeight:
-    release_z_m: float
-
-    def distance(self, poses):
-        heights = [poses[frame].position.z for _, _, frame, _ in ARMS]
-        return min(heights) - self.release_z_m if all(map(isfinite, heights)) else math.nan
+def pick_transfer_moves(prelift_z, release_z):
+    """识别后直接算出全部升降距离。调平后两臂高度等于后退前较低的 TCP 高度。"""
+    delta = release_z - prelift_z
+    moves = [(f"双臂抬升 {LIFT_M * 100:g} cm 后合爪", ((0.0, 0.0, LIFT_M),) * len(ARMS))]
+    if delta > 1e-9:
+        moves.append((f"双臂补抬 {delta * 100:.2f} cm 至 Z={release_z:.3f} m",
+                      ((0.0, 0.0, delta),) * len(ARMS)))
+    moves.append(("双臂约束后退并调平", None))
+    if delta < -1e-9:
+        moves.append((f"双臂下降 {-delta * 100:.2f} cm 至 Z={release_z:.3f} m",
+                      ((0.0, 0.0, delta),) * len(ARMS)))
+    label, offsets = moves[-1]
+    moves[-1] = (label + "后松爪", offsets)
+    moves.extend((
+        (f"双臂再下降 {POST_RELEASE_LOWER_M * 100:g} cm",
+         ((0.0, 0.0, -POST_RELEASE_LOWER_M),) * len(ARMS)),
+        (f"双臂各张开 {SPREAD_M * 100:g} cm", ((0.0, SPREAD_M, 0.0), (0.0, -SPREAD_M, 0.0))),
+    ))
+    return tuple(moves)
 
 
 class RigidRetreat:
@@ -876,12 +888,11 @@ def forward_side_panels(command):
     # 调平后箱体局部 X、Y、Z 分别对应基座的高度、宽度、进深。
     box_height, width, depth = BOX_SIZE_M
     height = box_height * FORWARD_STACK_LAYERS[command]
-    bottom_z = RELEASE_Z_M + GRASP_FROM_POS_M["l_box_grasp"][0] - box_height
     panels = []
     for name, sign in (("left", 1), ("right", -1)):
         panel = CollisionObject(id=f"forward_box_side_{name}", operation=CollisionObject.ADD)
         panel.header.frame_id = SCENE_FRAME
-        center = (FORWARD_START_X_M, sign * width / 2, bottom_z + height / 2)
+        center = (FORWARD_START_X_M, sign * width / 2, FORWARD_STACK_BOTTOM_Z_M + height / 2)
         panel.pose = make_pose(center, Rotation.identity())
         panel.primitives = [SolidPrimitive(type=SolidPrimitive.BOX,
                                            dimensions=[depth, FORWARD_PANEL_THICKNESS_M, height])]
@@ -1045,6 +1056,7 @@ class BoxNode(Node):
         self.region_timer = self.create_timer(1.0, self.refresh_box_regions)
         self.frame_poses = {}
         self.box_collision = None
+        self.pick_moves = {}
         self.grasp_boxes = {}
         self.tf_timer = self.create_timer(TF_PUBLISH_PERIOD_SEC, self.publish_tfs)
         self.scene_client = self.create_client(ApplyPlanningScene, "apply_planning_scene")
@@ -1295,6 +1307,15 @@ class BoxNode(Node):
         for marker_id, pose in other_boxes.items():
             object_id = f"{BOX_ID}_{marker_id}"
             boxes[object_id] = box_collision_object(object_id, pose)
+        frames = {self.tag_frame: marker_pose}
+        for frame, offset in GRASP_OFFSETS.items():
+            box = grasp_boxes[frame]
+            frames[frame] = shifted_pose(box, pose_rotation(box).apply(offset))
+        heights = [frames[frame].position.z for _, _, frame, _ in ARMS]
+        if not all(map(isfinite, heights)):
+            self.get_logger().error("抓取高度无效，停止识别")
+            return False
+        prelift_z = min(heights) + LIFT_M
         stale = [CollisionObject(id=key, operation=CollisionObject.REMOVE)
                  for key in self.scene_boxes if key not in boxes]
         if not self.apply_scene(*stale, *boxes.values()):
@@ -1304,10 +1325,13 @@ class BoxNode(Node):
             return False
         self.box_collision = collision
         self.grasp_boxes = grasp_boxes
-        self.frame_poses = {self.tag_frame: marker_pose}
-        for frame, offset in GRASP_OFFSETS.items():
-            box = grasp_boxes[frame]
-            self.frame_poses[frame] = shifted_pose(box, pose_rotation(box).apply(offset))
+        self.frame_poses = frames
+        self.pick_moves = {}
+        for commands, z in (("2、6", RELEASE_Z_M), ("4、14", HIGH_RELEASE_Z_M)):
+            moves = pick_transfer_moves(prelift_z, z)
+            self.pick_moves[z] = moves
+            self.get_logger().info(f"识别后确定输入 {commands} 的动作，预抬后较低 TCP Z={prelift_z:.4f} m，"
+                                   f"松爪 Z={z:.4f} m，{' → '.join(label for label, _ in moves)}")
         self.publish_tfs()
         return True
 
@@ -2110,29 +2134,16 @@ class BoxNode(Node):
         return True
 
     def box_transfer_moves(self, release_z_m=RELEASE_Z_M):
-        marker = self.frame_poses.get(self.tag_frame)
-        if marker is None:
-            self.get_logger().error(f"缺少 {self.tag_frame} 坐标，请重新输入 1 或 5 识别箱体")
+        moves = self.pick_moves.get(release_z_m)
+        if self.tag_frame not in self.frame_poses or moves is None:
+            self.get_logger().error("缺少识别时生成的搬运动作，请重新输入 1 或 5 识别箱体")
             return None
-        return (
-            (f"双臂抬升 {LIFT_M * 100:g} cm", ((0.0, 0.0, LIFT_M),) * len(ARMS)),
-            ("双臂约束后退并调平", None),  # 按规划的抬升终点计算后退目标
-            (f"双臂直线下降至较低 TCP 高度 {release_z_m:.3f} m", LowerToHeight(release_z_m)),
-            (f"双臂再下降 {POST_RELEASE_LOWER_M * 100:g} cm",
-             ((0.0, 0.0, -POST_RELEASE_LOWER_M),) * len(ARMS)),
-            (f"双臂各张开 {SPREAD_M * 100:g} cm", ((0.0, SPREAD_M, 0.0), (0.0, -SPREAD_M, 0.0))),
-        )
+        return moves
 
     def plan_box_transfers(self, start, starts, moves):
         if not moves:
             return []
         label, offsets = moves[0]
-        if isinstance(offsets, LowerToHeight):
-            lower = offsets.distance(starts)
-            if not isfinite(lower) or lower <= 0:
-                self.get_logger().error("较低 TCP 高度无效或未高于松爪高度，无法规划下降")
-                return None
-            offsets = ((0.0, 0.0, -lower),) * len(ARMS)
         if offsets is None:
             try:
                 retreat = RigidRetreat(starts)
@@ -2334,12 +2345,6 @@ class BoxNode(Node):
                 f"相对姿态角={math.degrees(retreat.relative_rotation.magnitude()):.3f}°；"
                 f"后退目标（{SCENE_FRAME}）：X={RETREAT_X_M:.4f}，"
                 f"左右 Y=±{retreat.span / 2:.4f}，Z={retreat.end[2]:.4f} m"
-            )
-        elif isinstance(moves[0][1], LowerToHeight):
-            descent = moves[0][1]
-            lower = descent.distance(starts)
-            self.get_logger().info(
-                f"较低 TCP 实测 Z={lower + descent.release_z_m:.4f} m，双臂同步下降 {lower * 100:.2f} cm"
             )
         refreshed = self.plan_box_transfers(actual, starts, moves)
         if refreshed is None:
@@ -2596,6 +2601,9 @@ class BoxNode(Node):
         except ValueError as error:
             log.error(str(error))
             return
+        # 预抬后合爪，到达动态高度后松爪，最后两段始终为下降和外张。
+        claw_after = {1: CLAW_CLOSED, len(moves) - 3: CLAW_OPEN}
+        log.info(f"输入 {command} 规划前确定动作，{' → '.join(label for label, _ in moves)}")
         current = self.read_joints()
         if current is None:
             return
@@ -2622,8 +2630,6 @@ class BoxNode(Node):
             if not self.execute_trajectory(preparation, label, current):
                 return
 
-        # 预抬后合爪，到达动态高度后松爪，最后两段始终为下降和外张。
-        claw_after = {1: CLAW_CLOSED, len(moves) - 3: CLAW_OPEN}
         for index, (label, _) in enumerate(moves):
             if confirm is not None and not confirm(f"按回车{label}，输入 q 退出："):
                 return
@@ -2642,7 +2648,7 @@ class BoxNode(Node):
         log.info("向前搬箱完成，双臂已张开")
 
     def pick_box(self, confirm=None, release_z_m=RELEASE_Z_M, *, fixed_seed=False, return_after=False):
-        # 执行时可能从实测位姿重新规划，整个动作期间沿用同一模式。
+        # 整条抱箱路径按同一构型模式预规划。
         self.fixed_seed = fixed_seed
         try:
             stages = self._pick_box(confirm, release_z_m)
@@ -2663,7 +2669,11 @@ class BoxNode(Node):
         moves = self.box_transfer_moves(release_z_m)
         if moves is None:
             return
-        self.command_claw(CLAW_OPEN)
+        # 前两段为预备和接近，最后两段为松爪后的下降和张开。
+        retreat_index = 2 + next(i for i, (_, offset) in enumerate(moves) if offset is None)
+        release_index = 2 + len(moves) - 3
+        self.get_logger().info(f"规划前选用松爪 Z={release_z_m:.3f} m 的动作，"
+                               f"{' → '.join(label for label, _ in moves)}")
         current = self.read_joints()
         if current is None:
             return
@@ -2675,13 +2685,15 @@ class BoxNode(Node):
         if stages is None:
             self.get_logger().error("抱箱和放箱路径未全部通过规划检查")
             return
-        planned_z = min(p.position.z for p in stages[3][3][1].values())
-        self.get_logger().info(f"规划后退终点 Z={planned_z:.4f} m，双臂下降 {(planned_z - release_z_m) * 100:.2f} cm")
-        print(f"{GREEN}预备、接近、抬升、后退、下降、再下降、张开共 {len(stages)} 段路径均已通过规划检查{RESET}")
+        planned_z = min(p.position.z for p in stages[retreat_index][3][1].values())
+        self.get_logger().info(f"规划后退终点 Z={planned_z:.4f} m，松爪高度 Z={release_z_m:.4f} m")
+        print(f"{GREEN}共 {len(stages)} 段路径均已通过规划检查："
+              f"{' → '.join(stage[0] for stage in stages)}{RESET}")
         if not self.execution_client.wait_for_server(timeout_sec=TIMEOUT_SEC):
             self.get_logger().error("execute_trajectory 动作服务不可用")
             return
 
+        self.command_claw(CLAW_OPEN)
         for index in range(len(stages)):
             label, trajectory, start, cartesian = stages[index]
             if cartesian is not None and all(name in trajectory.joint_trajectory.joint_names for name in TORSO_JOINTS):
@@ -2699,23 +2711,12 @@ class BoxNode(Node):
             if index == 1 and not self.apply_scene(CollisionObject(id=BOX_ID, operation=CollisionObject.REMOVE)):
                 self.restore_box_collision(collision)
                 return
-            pair = None
-            if index == 4:
-                # 下降前检查后退的实际终点，包括两臂相对位姿。
-                retreat = RigidRetreat(stages[index - 1][3][0])
-                pair = self.tcp_poses(actual)
-                if pair is None:
-                    self.get_logger().error("后退后无法获取双臂实测位姿，停止下降")
-                    return
-                if not retreat.matches(pair, 1.0):
-                    self.get_logger().warning("后退后双臂调平目标或相对位姿超差，继续进行下降前检查")
-            if index >= 2:
-                remaining_stages = self.prepare_transfer_for_execution(stages[index:], actual, moves[index - 2:], pair)
-                if remaining_stages is None:
-                    return
-                stages[index:] = remaining_stages
-                _, trajectory, start, _ = stages[index]
-            if index == 3:
+            # 所有搬运段均已在开始前规划。实测偏差过大时停止，不在持箱时改道。
+            if index >= 2 and any(abs(actual[name] - expected[name]) > MOVEIT_START_TOLERANCE
+                                  for name in trajectory.joint_trajectory.joint_names):
+                self.get_logger().error(f"{label}起点超出预规划轨迹容差，停止执行")
+                return
+            if index == retreat_index:
                 v, a = retreat_peaks(trajectory)
                 details = "，".join(f"{name} {speed:.1%}/{accel:.1%}"
                                    for name, speed, accel in zip(trajectory.joint_trajectory.joint_names, v, a))
@@ -2732,8 +2733,18 @@ class BoxNode(Node):
             if not self.execute_trajectory(trajectory, label, start):
                 return
             print(f"{GREEN}已完成{label}{RESET}")
-            # 抬升后合爪，下降到放箱高度后松爪。
-            if index in (2, 4) and not self.wait_for_claw(CLAW_CLOSED if index == 2 else CLAW_OPEN):
+            if index == retreat_index:
+                # 补抬或等高时后退结束就要松爪，先检查实际终点。
+                measured = self.read_joints()
+                pair = self.tcp_poses(measured) if measured is not None else None
+                if pair is None:
+                    self.get_logger().error("后退后无法获取双臂实测位姿，停止执行")
+                    return
+                if not RigidRetreat(cartesian[0]).matches(pair, 1.0):
+                    self.get_logger().warning("后退后双臂调平目标或相对位姿超差")
+            if index == 2 and not self.wait_for_claw(CLAW_CLOSED):
+                return
+            if index == release_index and not self.wait_for_claw(CLAW_OPEN):
                 return
 
         return stages
