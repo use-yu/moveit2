@@ -417,14 +417,29 @@ class FixedSeedTests(unittest.TestCase):
         self.assertEqual(seeds[3], {**seeds[2], **left, **body})
 
     def test_no_right_lead(self):
-        node = Mock(fixed_seed=True)
-        node.plan_cartesian.return_value = node.plan_shared_body_line.return_value = None
-        node.plan_rigid_retreat.return_value = None
-        self.assertEqual(list(b.BoxNode.cartesian_candidates(node, {}, {}, {})), [])
-        node.plan_shared_body_line.assert_called_once_with({}, {}, {}, *b.ARMS, speed_scale=b.ARM_SPEED_SCALE)
-        self.assertEqual(list(b.BoxNode.retreat_candidates(node, {}, None)), [])
-        self.assertEqual([c.args[2:] for c in node.plan_rigid_retreat.call_args_list],
-                         [(b.ARMS, False), (b.ARMS, True)])
+        for fixed in (False, True):
+            for height in (b.RELEASE_Z_M, b.HIGH_RELEASE_Z_M):
+                with self.subTest(fixed=fixed, height=height):
+                    node = Mock()
+                    node.plan_cartesian.return_value = node.plan_shared_body_line.return_value = None
+                    node.plan_rigid_retreat.return_value = None
+
+                    def plan(confirm, release):
+                        self.assertEqual(node.fixed_seed, fixed)
+                        self.assertEqual(release, height)
+                        list(b.BoxNode.cartesian_candidates(node, {}, {}, {}))
+                        list(b.BoxNode.retreat_candidates(node, {}, None))
+                        return None
+
+                    node._pick_box.side_effect = plan
+                    b.BoxNode.pick_box(node, release_z_m=height, fixed_seed=fixed)
+                    node.plan_shared_body_line.assert_called_once_with(
+                        {}, {}, {}, *b.ARMS, speed_scale=b.ARM_SPEED_SCALE)
+                    self.assertEqual([c.args[2:] for c in node.plan_rigid_retreat.call_args_list],
+                                     [(b.ARMS, False), (b.ARMS, True)])
+                    # 抱箱退出后，向前搬箱仍可使用右臂主导。
+                    list(b.BoxNode.cartesian_candidates(node, {}, {}, {}))
+                    self.assertEqual(node.plan_shared_body_line.call_args.args[3:], b.ARMS[::-1])
 
     def test_failure_reports_duration_and_resets_mode(self):
         node = Mock()

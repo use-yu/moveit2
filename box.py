@@ -1036,6 +1036,8 @@ def manual_move_state(raw):
 
 
 class BoxNode(Node):
+    allow_right_lead = True
+
     def __init__(self, sim=False):
         super().__init__("aruco_box_obstacle")
         self.sim = sim
@@ -1906,7 +1908,7 @@ class BoxNode(Node):
         path = self.plan_cartesian(start, targets, cache, speed_scale=speed_scale)
         if path is not None and self.validate_path(path, start, (starts, targets), synchronized):
             yield path
-        orders = (ARMS,) if self.fixed_seed else (ARMS, ARMS[::-1])
+        orders = (ARMS, ARMS[::-1]) if self.allow_right_lead else (ARMS,)
         for lead, follow in orders:
             path = self.plan_shared_body_line(start, starts, targets, lead, follow, speed_scale=speed_scale)
             if path is not None and self.validate_path(path, start, (starts, targets), synchronized):
@@ -1941,7 +1943,7 @@ class BoxNode(Node):
     def retreat_candidates(self, start, retreat):
         # 优先固定躯干。联动时由一侧先求躯干和手臂，另一侧在同一躯干状态下求解。
         modes = [(ARMS, False), (ARMS, True)]
-        if not self.fixed_seed:
+        if self.allow_right_lead:
             modes.append((ARMS[::-1], True))
         for order, use_body in modes:
             result = self.plan_rigid_retreat(start, retreat, order, use_body)
@@ -2658,8 +2660,9 @@ class BoxNode(Node):
         return True
 
     def pick_box(self, confirm=None, release_z_m=RELEASE_Z_M, *, fixed_seed=False, return_after=False):
-        # 整条抱箱路径按同一构型模式预规划。
+        # 输入 2、4、6、14 均只尝试纯双臂和左臂主导，与预备位 IK 初值选择无关。
         self.fixed_seed = fixed_seed
+        self.allow_right_lead = False
         try:
             stages = self._pick_box(confirm, release_z_m)
             if stages is None or not return_after:
@@ -2670,6 +2673,7 @@ class BoxNode(Node):
                 self.return_box(stages, confirm)
         finally:
             self.fixed_seed = False
+            self.allow_right_lead = True
 
     def _pick_box(self, confirm, release_z_m):
         if self.box_collision is None:
