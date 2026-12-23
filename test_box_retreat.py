@@ -221,8 +221,8 @@ class ForwardBoxTests(unittest.TestCase):
                 self.assertEqual(result, (None, node.plan_box_transfers.return_value))
                 self.assertEqual(list(node.apply_scene.call_args_list[0].args), b.forward_side_panels(preset))
                 seeds = [call.args[3] for call in node._solve_ik.call_args_list]
-                zero_torso = {**current, **dict.fromkeys(b.TORSO_JOINTS, 0.)}
-                self.assertEqual(seeds, [current, current, zero_torso, current])
+                torso_seed = {**current, "body_joint1": 0., "body_joint2": np.pi / 6}
+                self.assertEqual(seeds, [current, current, torso_seed, current])
                 self.assertEqual(current[b.TORSO_JOINTS[0]], .03)
 
     def test_forward_body_fallback_at_matching_configuration(self):
@@ -237,8 +237,8 @@ class ForwardBoxTests(unittest.TestCase):
             self.assertEqual(plan, (None, node.plan_box_transfers.return_value))
             calls = node._solve_ik.call_args_list
             self.assertEqual([c.args[0] for c in calls], ["left_arm", "left_body", "right_arm"])
-            self.assertEqual([c.kwargs["timeout"] for c in calls], [0.1] * 3)
-            self.assertEqual(calls[1].args[3], {**b.FORWARD_ARM_SEED, "body_joint1": 0., "body_joint2": 0.})
+            self.assertEqual([c.kwargs["timeout"] for c in calls], [b.IK_TIMEOUT_SEC] * 3)
+            self.assertEqual(calls[1].args[3], {**b.FORWARD_ARM_SEED, "body_joint1": 0., "body_joint2": np.pi / 6})
             node.plan_joint_motion.assert_not_called()
             node._solve_ik_candidates_from_seed.assert_not_called()
 
@@ -438,8 +438,9 @@ class FixedSeedTests(unittest.TestCase):
         for seed in seeds[:3]:
             np.testing.assert_allclose(np.rad2deg([seed[n] for n in b.ARM_JOINTS]),
                                        [19, -36, -81, -64, -29, -136, -20, 31, 76, 74, 29, -45])
-        for seed, value in zip(seeds, [.15, .15, 0.]):
-            self.assertEqual([seed[n] for n in b.TORSO_JOINTS], [value, value])
+        for seed in seeds[:2]:
+            self.assertEqual([seed[n] for n in b.TORSO_JOINTS], [.15, .15])
+        self.assertEqual([seeds[2][n] for n in b.TORSO_JOINTS], [0., np.pi / 6])
         self.assertEqual(seeds[3], {**seeds[2], **left, **body})
 
     def test_no_right_lead(self):
@@ -463,9 +464,15 @@ class FixedSeedTests(unittest.TestCase):
                         {}, {}, {}, *b.ARMS, speed_scale=b.ARM_SPEED_SCALE)
                     self.assertEqual([c.args[2:] for c in node.plan_rigid_retreat.call_args_list],
                                      [(b.ARMS, False), (b.ARMS, True)])
-                    # 抱箱退出后，向前搬箱仍可使用右臂主导。
-                    list(b.BoxNode.cartesian_candidates(node, {}, {}, {}))
-                    self.assertEqual(node.plan_shared_body_line.call_args.args[3:], b.ARMS[::-1])
+                    # 批量指令切换到向前搬箱后，仍只尝试纯双臂和左臂主导。
+                    node.plan_cartesian.reset_mock()
+                    node.plan_shared_body_line.reset_mock()
+                    ready, moves = b.forward_box_targets("20")
+                    targets = moves[0][1]
+                    list(b.BoxNode.cartesian_candidates(node, {}, ready, targets, synchronized=True))
+                    node.plan_cartesian.assert_called_once()
+                    node.plan_shared_body_line.assert_called_once_with(
+                        {}, ready, targets, *b.ARMS, speed_scale=b.ARM_SPEED_SCALE)
 
     def test_failure_reports_duration_and_resets_mode(self):
         node = Mock()

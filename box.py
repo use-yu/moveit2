@@ -195,6 +195,10 @@ FORWARD_ARM_SEED = dict(zip(ARM_JOINTS, map(math.radians, (  # 输入 10、11 �
     -11, 28, 88, 65, 36, -45,
 )), strict=True))
 TORSO_JOINTS = ("body_joint1", "body_joint2")
+PREGRASP_TORSO_SEED = {
+    "body_joint1": 0.0,                 # 升降初值（m）
+    "body_joint2": math.radians(0.0),  # 腰部初值 +30°
+}
 RECOGNITION_LIFT_M = {"1": 0.0, "5": 0.15}  # 升降绝对位置，腰部均为 0 rad
 BODY_JOINTS = ("base_joint1", "base_joint2", "body_joint1", "body_joint2", "head_joint")
 LINEAR_JOINTS = ("base_joint1", "body_joint1")
@@ -1051,8 +1055,6 @@ def manual_move_state(raw):
 
 
 class BoxNode(Node):
-    allow_right_lead = True
-
     def __init__(self, sim=False):
         super().__init__("aruco_box_obstacle")
         self.sim = sim
@@ -1683,7 +1685,7 @@ class BoxNode(Node):
 
         参数：
             group:
-                SRDF 规划组，例如 ``left_arm``、``right_body``。
+                SRDF 规划组，例如 ``left_arm``、``left_body``。
             link:
                 沿直线运动的末端 link，例如 ``l_box`` 或 ``r_box``。
             end_pose:
@@ -1923,11 +1925,10 @@ class BoxNode(Node):
         path = self.plan_cartesian(start, targets, cache, speed_scale=speed_scale)
         if path is not None and self.validate_path(path, start, (starts, targets), synchronized):
             yield path
-        orders = (ARMS, ARMS[::-1]) if self.allow_right_lead else (ARMS,)
-        for lead, follow in orders:
-            path = self.plan_shared_body_line(start, starts, targets, lead, follow, speed_scale=speed_scale)
-            if path is not None and self.validate_path(path, start, (starts, targets), synchronized):
-                yield path
+        # 躯干联动只由左臂主导，右臂跟随。
+        path = self.plan_shared_body_line(start, starts, targets, *ARMS, speed_scale=speed_scale)
+        if path is not None and self.validate_path(path, start, (starts, targets), synchronized):
+            yield path
 
     def check_cartesian_pair(self, state, starts, targets, synchronized, endpoint):
         poses = self.forward_poses(state, [link for _, link, _, _ in ARMS])
@@ -1956,12 +1957,9 @@ class BoxNode(Node):
         return {frame: poses[link] for _, link, frame, _ in ARMS}
 
     def retreat_candidates(self, start, retreat):
-        # 优先固定躯干。联动时由一侧先求躯干和手臂，另一侧在同一躯干状态下求解。
-        modes = [(ARMS, False), (ARMS, True)]
-        if self.allow_right_lead:
-            modes.append((ARMS[::-1], True))
-        for order, use_body in modes:
-            result = self.plan_rigid_retreat(start, retreat, order, use_body)
+        # 优先固定躯干，联动时由左臂主导。
+        for use_body in (False, True):
+            result = self.plan_rigid_retreat(start, retreat, ARMS, use_body)
             if result is None:
                 continue
             trajectory, progress = result
@@ -2043,7 +2041,7 @@ class BoxNode(Node):
         return True
 
     def fixed_pregrasp_candidates(self, current, pregrasp, arm_seed, *, ik_timeout=IK_TIMEOUT_SEC):
-        """每种模式只求一次，纯臂保持实测躯干，联动从零位开始求解。"""
+        """每种模式只求一次，纯臂保持实测躯干，联动使用预设的升降和腰部初值。"""
         seed_label = "当前双臂初值" if arm_seed is None else "固定初值"
         (left_group, left_link, left_frame, _), (right_group, right_link, right_frame, _) = ARMS
         for group, lead, names in (
@@ -2054,7 +2052,7 @@ class BoxNode(Node):
             if arm_seed is not None:
                 seed.update(arm_seed)
             if lead == "left_body":
-                seed.update(dict.fromkeys(TORSO_JOINTS, 0.0))
+                seed.update(PREGRASP_TORSO_SEED)
             left = self._solve_ik(lead, left_link, pregrasp[left_frame], seed,
                                   timeout=ik_timeout, plan_frame=SCENE_FRAME)
             if left is None or not all(name in left for name in names[:-6]):
@@ -2680,7 +2678,6 @@ class BoxNode(Node):
     def pick_box(self, confirm=None, release_z_m=RELEASE_Z_M, *, fixed_seed=False, return_after=False):
         # 输入 2、4、6、14 均只尝试纯双臂和左臂主导，与预备位 IK 初值选择无关。
         self.fixed_seed = fixed_seed
-        self.allow_right_lead = False
         try:
             stages = self._pick_box(confirm, release_z_m)
             if stages is None or not return_after:
@@ -2691,7 +2688,6 @@ class BoxNode(Node):
                 self.return_box(stages, confirm)
         finally:
             self.fixed_seed = False
-            self.allow_right_lead = True
 
     def _pick_box(self, confirm, release_z_m):
         if self.box_collision is None:
