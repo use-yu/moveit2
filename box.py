@@ -31,6 +31,7 @@
 两者均在旋转、横移、前后移动前分别识别同一标签，按最新基坐标计算本段动作。9 始终订阅实际话题，--sim 也会发布速度。
 8、9 首轮横移后若标签 X 超过 1.6 m，先靠近至 1.6 m，再完整对齐一次。
 22 单次识别 ArUco，同步发送前后、横移和旋转速度，无转轮等待，目标与 9 相同。
+23、24、25 直接后退 35 cm，发送转向预指令并等待 2.5 s，再分别旋转 +90°、-90°、-180°。
 10、11 按基坐标系固定点向前搬箱，起始高度分别为 0.983 m 和 0.688 m，无需视觉识别。
 15/16、17/18、19/20 分别沿用 10、11 的动作，以当前双臂关节角作为预备位逆解初值。
 12、13 只添加输入 10、11 对应的双层、单层侧板。切换时替换原侧板，输入 0 清除所有障碍物。
@@ -255,9 +256,11 @@ MANUAL_MOVE_RESULT_TOPIC = MANUAL_MOVE_TOPIC + "_result"
 MANUAL_MOVE_TIMEOUT_SEC = 120.0
 MOBILE_SPEED_Y_MPS = -0.05
 MOBILE_SPEED_DURATION_SEC = 6
-MOBILE_SPEED_RATE_HZ = 10  # 速度指令发布频率（Hz），输入 8、9、22 和抱箱后横移共用
+MOBILE_SPEED_RATE_HZ = 10  # 底盘速度指令发布频率（Hz）
+BACKUP_DISTANCE_M = 0.35  # 输入 23～25 直接后退的距离（m）
+BACKUP_TURN_DEG = {"23": 90, "24": -90, "25": -180}  # 逆时针为正
 
-# 输入 8、9、22 共用对齐参数，只有 8、9 发送转轮预指令。
+# 输入 8、9、22～25 共用速度参数。23～25 仅旋转前发送转轮预指令。
 ALIGN_DISTANCE_M = 0.60     # 对齐后标签在底盘基坐标系中的目标 X（m）
 ALIGN_INTERMEDIATE_X_M = 1.60  # 输入 8、9 首轮横移后超过此距离，先靠近再对齐一次
 ALIGN_SPEED_MPS = 0.3      # 前后、左右平移速度上限（m/s）
@@ -2566,15 +2569,44 @@ class BoxNode(Node):
         log.info("对齐速度指令已发完，无位置反馈。抱箱前请重新输入 1 或 5 识别" if started else "无需移动")
         return True
 
-    def run_alignment_segment(self, axis, values):
+    def backup_and_turn(self, command, confirm=None):
+        log = self.get_logger()
+        angle = BACKUP_TURN_DEG[command]
+        try:
+            backup = alignment_profile(-BACKUP_DISTANCE_M, ALIGN_SPEED_MPS, ALIGN_LINEAR_ACCEL, ALIGN_LINEAR_JERK)
+            turn = alignment_profile(math.radians(angle), ALIGN_YAW_RADPS, ALIGN_YAW_ACCEL, ALIGN_YAW_JERK)
+        except ValueError as error:
+            log.error(str(error))
+            return False
+        label = f"底盘后退 {BACKUP_DISTANCE_M*100:g} cm，再旋转 {angle:+g}°"
+        if confirm is not None and not confirm(f"按回车执行{label}，q 取消："):
+            return False
+        if not self.mobile_speed_publisher.get_subscription_count():
+            log.error(f"{MOBILE_SPEED_TOPIC} 无订阅端，未移动")
+            return False
+        log.info(label)
+        self.box_collision = None
+        self.grasp_boxes.clear()
+        self.frame_poses.clear()
+        if not self.run_alignment_segment("x", backup, steer=False):
+            return False
+        if not self.run_alignment_segment("yaw", turn):
+            return False
+        log.info("底盘后退和旋转指令已发完，无位置反馈")
+        return True
+
+    def run_alignment_segment(self, axis, values, *, steer=True):
         pub = self.mobile_speed_publisher
         dt = 1.0 / MOBILE_SPEED_RATE_HZ
         combined = axis == "xyyaw"
-        wait = 0.0 if combined else ALIGN_STEER_WAIT_SEC
+        wait = ALIGN_STEER_WAIT_SEC if steer and not combined else 0.0
         self.get_logger().info(f"底盘 {axis} 转轮等待 {wait:g} s，"
                                f"运动时长 {len(values)*dt:.2f} s，含加减速")
         try:
-            if not combined:
+            if wait:
+                if not pub.get_subscription_count():
+                    self.get_logger().error("底盘订阅端断开，取消转轮预指令")
+                    return False
                 pub.publish(alignment_twist(axis, math.copysign(ALIGN_STEER_SPEED, values[0])))
                 if not self.spin_for(wait):
                     return False
@@ -2582,7 +2614,7 @@ class BoxNode(Node):
             for index, speed in enumerate(values):
                 deadline = start + (index + 1) * dt
                 if monotonic() >= deadline or not pub.get_subscription_count():
-                    self.get_logger().error("底盘指令超时或订阅端断开，中止开环对齐")
+                    self.get_logger().error("底盘指令超时或订阅端断开，中止底盘运动")
                     return False
                 pub.publish(speed if combined else alignment_twist(axis, speed))
                 if not self.spin_for(deadline - monotonic()):
@@ -2917,9 +2949,9 @@ def parse_menu_commands(line):
     line = line.strip().replace("，", ",").removesuffix(",")
     result = []
     for part in line.split(","):
-        match = re.fullmatch(r"(2[0-2]|1[0-9]|[0-9])(?:\s*-\s*(2[0-2]|1[0-9]|[0-9]))?", part.strip())
+        match = re.fullmatch(r"(2[0-5]|1[0-9]|[0-9])(?:\s*-\s*(2[0-5]|1[0-9]|[0-9]))?", part.strip())
         if not match:
-            raise ValueError("请输入 0 到 22 的菜单编号，例如 1-4 或 8,5,3,1")
+            raise ValueError("请输入 0 到 25 的菜单编号，例如 1-4 或 8,5,3,1")
         first = int(match[1])
         last = int(match[2]) if match[2] else first
         if last < first:
@@ -3002,6 +3034,8 @@ def main():
             return node.move_to_recognition(0.0, confirm_motion)
         elif command == "22":
             return node.align_mobile(confirm_motion, aruco=True, simultaneous=True)
+        elif command in BACKUP_TURN_DEG:
+            return node.backup_and_turn(command, confirm_motion)
         elif command == "0":
             return node.clear_scene()
 
@@ -3011,7 +3045,8 @@ def main():
     try:
         while rclpy.ok():
             print("输入 1 头部 0.785 rad、腰部和升降归零后识别，2 规划抱箱，3 添加桌板，4 规划抱箱（高位松爪），5 头部 0.785 rad、腰部归零、升降至 0.15 m 后识别，6 固定初值抱箱（低位松爪），7 底盘相对移动，8 AprilTag 对齐底盘，9 ArUco 对齐底盘，10/11 固定初值向前搬箱（起始高度 0.983/0.688 m），12 添加双层侧板，13 添加单层侧板，14 固定初值抱箱（高位松爪），15/16、17/18、19/20 当前双臂初值向前搬箱（起始高度 0.983/0.688 m，高度参数依次为 "
-                  f"{FORWARD_HEIGHT_M:.3f}、{FORWARD_HEIGHT_OVERRIDES_M['17']:.3f}、{FORWARD_HEIGHT_OVERRIDES_M['19']:.3f} m），21 腰部和升降归零，22 ArUco 底盘同步对齐，0 清除，q 退出。支持批量输入 1-4 或 8,5,3,1：", end="", flush=True)
+                  f"{FORWARD_HEIGHT_M:.3f}、{FORWARD_HEIGHT_OVERRIDES_M['17']:.3f}、{FORWARD_HEIGHT_OVERRIDES_M['19']:.3f} m），21 腰部和升降归零，22 ArUco 底盘同步对齐，"
+                  "23/24/25 后退 35 cm 再旋转 +90°/-90°/-180°，0 清除，q 退出。支持批量输入 1-4 或 8,5,3,1：", end="", flush=True)
             command = read_command()
             if command == "q":
                 break

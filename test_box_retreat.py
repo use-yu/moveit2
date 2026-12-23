@@ -59,8 +59,13 @@ class MenuBatchTests(unittest.TestCase):
         self.assertEqual(self.run_menu("21-22", node), ["move_to_recognition", "align_mobile"])
         node.align_mobile.assert_called_once_with(None, aruco=True, simultaneous=True)
 
+    def test_backup_turn_menu(self):
+        node = Mock()
+        self.assertEqual(self.run_menu("23-25", node), ["backup_and_turn"] * 3)
+        self.assertEqual([c.args[0] for c in node.backup_and_turn.call_args_list], ["23", "24", "25"])
+
     def test_invalid_batch_runs_nothing(self):
-        self.assertEqual(self.run_menu("1,23\n3,4-2\n8,,1\n0,q", Mock()), [])
+        self.assertEqual(self.run_menu("1,26\n3,4-2\n8,,1\n0,q", Mock()), [])
 
     def test_failure_cancels_only_current_batch(self):
         node = Mock()
@@ -318,6 +323,43 @@ class ForwardBoxTests(unittest.TestCase):
         node.move_mobile_after_placement.assert_not_called()
         node.return_box.assert_not_called()
         self.assertEqual([c.args[0] for c in node.forward_box.call_args_list], ["10", "11"])
+
+
+class BackupTurnTests(unittest.TestCase):
+    def test_distance_steering_and_angle(self):
+        for command, degrees in (("23", 90), ("24", -90), ("25", -180)):
+            node = Mock()
+            node.run_alignment_segment.side_effect = b.BoxNode.run_alignment_segment.__get__(node)
+            now = 0.
+            sent = []
+            def wait(dt):
+                nonlocal now
+                now += dt
+                return True
+            node.spin_for.side_effect = wait
+            node.mobile_speed_publisher.publish.side_effect = lambda m: sent.append((now, m))
+            with patch.object(b, "monotonic", side_effect=lambda: now), patch.object(b.rclpy, "ok", return_value=True):
+                self.assertTrue(b.BoxNode.backup_and_turn(node, command))
+            stop = next(i for i, (_, m) in enumerate(sent) if m == b.Twist())
+            self.assertEqual(sent[0][0], 0.)
+            self.assertTrue(all(m.linear.x > 0 and not m.angular.z for _, m in sent[:stop]))
+            self.assertAlmostEqual(sum(m.linear.x for _, m in sent[:stop])/b.MOBILE_SPEED_RATE_HZ, .35)
+            t, steer = sent[stop+1]
+            self.assertEqual(t, sent[stop][0])
+            self.assertAlmostEqual(steer.angular.z, np.sign(degrees)*.001)
+            self.assertAlmostEqual(sent[stop+2][0] - t, 2.5)
+            turn = sent[stop+2:-1]
+            self.assertTrue(all(m.linear == b.Vector3() for _, m in turn))
+            self.assertAlmostEqual(sum(m.angular.z for _, m in turn)/b.MOBILE_SPEED_RATE_HZ, np.deg2rad(degrees))
+            self.assertEqual(sent[-1][1], b.Twist())
+
+    def test_abort_before_turn(self):
+        node = Mock()
+        self.assertFalse(b.BoxNode.backup_and_turn(node, "23", lambda _: False))
+        node.run_alignment_segment.assert_not_called()
+        node.run_alignment_segment.return_value = False
+        self.assertFalse(b.BoxNode.backup_and_turn(node, "23"))
+        node.run_alignment_segment.assert_called_once()
 
 
 class AlignmentTests(unittest.TestCase):
