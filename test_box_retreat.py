@@ -29,7 +29,7 @@ class MenuBatchTests(unittest.TestCase):
     def test_mixed_ranges_and_repeats(self):
         self.assertEqual(b.parse_menu_commands("0，10 - 12, 12,14"), ["0", "10", "11", "12", "12", "14"])
 
-    def test_current_arm_menu(self):
+    def test_fixed_body_menu(self):
         node = Mock()
         self.assertEqual(self.run_menu("15-20", node), ["forward_box"] * 6)
         self.assertEqual([c.args[0] for c in node.forward_box.call_args_list], ["15", "16", "17", "18", "19", "20"])
@@ -264,7 +264,7 @@ class ForwardBoxTests(unittest.TestCase):
             node.move_mobile_after_placement.assert_not_called()
             node.return_box.assert_not_called()
 
-    def test_current_arm_seed_and_matching_preset(self):
+    def test_fixed_body_seed_and_matching_preset(self):
         for command, preset, height in (
             ("17", "10", .719), ("18", "11", .719),
             ("19", "10", .599), ("20", "11", .599),
@@ -277,16 +277,33 @@ class ForwardBoxTests(unittest.TestCase):
                 node = Mock()
                 current = {name: (i + 1) * .03 for i, name in enumerate(b.SHARED_PATH_JOINTS)}
                 node.fixed_pregrasp_candidates.side_effect = b.BoxNode.fixed_pregrasp_candidates.__get__(node)
-                # 纯臂右侧求解失败，继续检查联动模式左右臂的初值。
-                node._solve_ik.side_effect = [current, None, current, current]
-                node.check_pregrasp_endpoint.return_value = True
-                result = b.BoxNode.plan_forward_box(node, command, current, ready, moves)
-                self.assertEqual(result, (None, node.plan_box_transfers.return_value))
+                target = dict.fromkeys(b.SHARED_PATH_JOINTS, .05)
+                node._solve_ik.side_effect = [target, target]
+                with patch.object(b, "trajectory_state", return_value=target):
+                    result = b.BoxNode.plan_forward_box(node, command, current, ready, moves)
+                self.assertEqual(result, (node.plan_joint_motion.return_value, node.plan_box_transfers.return_value))
                 self.assertEqual(list(node.apply_scene.call_args_list[0].args), b.forward_side_panels(preset))
-                seeds = [call.args[3] for call in node._solve_ik.call_args_list]
-                torso_seed = {**current, "body_joint1": 0., "body_joint2": np.pi / 6}
-                self.assertEqual(seeds, [current, current, torso_seed, current])
-                self.assertEqual(current[b.TORSO_JOINTS[0]], .03)
+                calls = node._solve_ik.call_args_list
+                self.assertEqual([c.args[0] for c in calls], ["left_body", "right_arm"])
+                left, right = [c.args[3] for c in calls]
+                self.assertEqual(left["body_joint1"], 0.)
+                np.testing.assert_allclose(np.rad2deg([left[n] for n in b.SHARED_PATH_JOINTS[1:]]),
+                                           [-10, 89, -48, -50, -79, -12, -138, -90, 50, 47, 84, 11, -47])
+                self.assertEqual(right, {**left, **{n: target[n] for n in b.SHARED_PATH_JOINTS[:-6]}})
+                node.plan_joint_motion.assert_called_once_with(current, target, "dual_arm_body", b.SHARED_PATH_JOINTS)
+                node.plan_box_transfers.assert_called_once_with(target, ready, moves)
+                self.assertEqual(current["body_joint1"], .03)
+
+    def test_body_only_failure_does_not_fall_back_to_pure_arms(self):
+        node = Mock()
+        node.fixed_pregrasp_candidates.side_effect = b.BoxNode.fixed_pregrasp_candidates.__get__(node)
+        node._solve_ik.return_value = None
+        ready, moves = b.forward_box_targets("20")
+        self.assertIsNone(b.BoxNode.plan_forward_box(node, "20", {}, ready, moves))
+        node._solve_ik.assert_called_once()
+        self.assertEqual(node._solve_ik.call_args.args[0], "left_body")
+        node.plan_joint_motion.assert_not_called()
+        node.plan_box_transfers.assert_not_called()
 
     def test_forward_body_fallback_at_matching_configuration(self):
         for command in ("10", "11"):

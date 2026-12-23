@@ -38,7 +38,7 @@
 22 单次识别 ArUco，同步发送前后、横移和旋转速度，无转轮等待，目标与 9 相同。
 23、24、25 直接后退 35 cm，发送转向预指令并等待 2.5 s，再分别旋转 +90°、-90°、-180°。
 10、11 按基坐标系固定点向前搬箱，起始高度分别为 0.983 m 和 0.688 m，无需视觉识别。
-15/16、17/18、19/20 分别沿用 10、11 的动作，以当前双臂关节角作为预备位逆解初值。
+15/16、17/18、19/20 分别沿用 10、11 的动作，预备位直接使用固定的 14 关节初值求解 dual_arm_body。
 12、13 只添加输入 10、11 对应的双层、单层侧板。切换时替换原侧板，输入 0 清除所有障碍物。
 --interactive 会在识别位运动、抱箱、底盘移动和返程动作前等待回车确认。
 
@@ -204,6 +204,15 @@ FORWARD_ARM_SEED = dict(zip(ARM_JOINTS, map(math.radians, (  # 输入 10、11 �
     11, -27, -88, -64, -37, -136,
     -11, 28, 88, 65, 36, -45,
 )), strict=True))
+# 输入 15～20 专用预备位 IK 初值。升降为米，腰部和双臂角度转为弧度。
+FORWARD_BODY_SEED = {
+    "body_joint1": 0.0,
+    "body_joint2": math.radians(-10.0),
+    **dict(zip(ARM_JOINTS, map(math.radians, (
+        89, -48, -50, -79, -12, -138,
+        -90, 50, 47, 84, 11, -47,
+    )), strict=True)),
+}
 TORSO_JOINTS = ("body_joint1", "body_joint2")
 PREGRASP_TORSO_SEED = {
     "body_joint1": 0.1,                 # 升降初值（m）
@@ -285,7 +294,7 @@ POST_RELEASE_LOWER_M = 0.050  # 松爪后双臂再下降 5 cm
 SPREAD_M = 0.08
 
 FORWARD_HEIGHT_M = 0.747  # 输入 10/11、15/16 的高度参数（m）
-CURRENT_ARM_PRESETS = {  # 当前双臂初值，沿用对应的起始位和侧板
+FORWARD_BODY_PRESETS = {  # 输入 15～20 的预备位只规划 dual_arm_body，沿用对应的起始位和侧板
     "15": "10", "16": "11",
     "17": "10", "18": "11",
     "19": "10", "20": "11",
@@ -475,7 +484,7 @@ def point_time_ns(point):
 
 def forward_box_targets(command):
     """返回预备位和各段绝对 TCP 目标，重规划时仍以基坐标系固定点为准。"""
-    start_z, nominal_z = FORWARD_Z_PRESETS[CURRENT_ARM_PRESETS.get(command, command)]
+    start_z, nominal_z = FORWARD_Z_PRESETS[FORWARD_BODY_PRESETS.get(command, command)]
     height = FORWARD_HEIGHT_OVERRIDES_M.get(command, FORWARD_HEIGHT_M)
     release_z = nominal_z + (height - 0.747)
     prelift_z = start_z + FORWARD_PRELIFT_M
@@ -924,7 +933,7 @@ def forward_side_panels(command):
     """按输入 2 放置第一层时的箱底高度，在取箱位置生成左右侧板。"""
     # 调平后箱体局部 X、Y、Z 分别对应基座的高度、宽度、进深。
     box_height, width, depth = BOX_SIZE_M
-    height = box_height * FORWARD_STACK_LAYERS[CURRENT_ARM_PRESETS.get(command, command)]
+    height = box_height * FORWARD_STACK_LAYERS[FORWARD_BODY_PRESETS.get(command, command)]
     panels = []
     for name, sign in (("left", 1), ("right", -1)):
         panel = CollisionObject(id=f"forward_box_side_{name}", operation=CollisionObject.ADD)
@@ -2078,23 +2087,24 @@ class BoxNode(Node):
                     return False
         return True
 
-    def fixed_pregrasp_candidates(self, current, pregrasp, arm_seed, *, ik_timeout=IK_TIMEOUT_SEC):
-        """每种模式只求一次，纯臂保持实测躯干，联动使用预设的升降和腰部初值。"""
-        seed_label = "当前双臂初值" if arm_seed is None else "固定初值"
+    def fixed_pregrasp_candidates(self, current, pregrasp, joint_seed, *, body_only=False,
+                                  ik_timeout=IK_TIMEOUT_SEC):
+        """每种模式只求一次。输入 15～20 跳过纯臂，直接使用完整的躯干和双臂初值。"""
         (left_group, left_link, left_frame, _), (right_group, right_link, right_frame, _) = ARMS
         for group, lead, names in (
             ("dual_arm", left_group, ARM_JOINTS),
             ("dual_arm_body", "left_body", SHARED_PATH_JOINTS),
         ):
+            if body_only and group == "dual_arm":
+                continue
             seed = current.copy()
-            if arm_seed is not None:
-                seed.update(arm_seed)
             if lead == "left_body":
                 seed.update(PREGRASP_TORSO_SEED)
+            seed.update(joint_seed)
             left = self._solve_ik(lead, left_link, pregrasp[left_frame], seed,
                                   timeout=ik_timeout, plan_frame=SCENE_FRAME)
             if left is None or not all(name in left for name in names[:-6]):
-                self.get_logger().warning(f"{group} {seed_label}左臂 IK 失败")
+                self.get_logger().warning(f"{group} 固定初值左臂 IK 失败")
                 continue
             target = {name: left[name] for name in names[:-6]}
             # 右臂沿用指定初值，联动时跟随左臂求出的腰部和升降。
@@ -2102,10 +2112,10 @@ class BoxNode(Node):
             right = self._solve_ik(right_group, right_link, pregrasp[right_frame], right_seed,
                                    timeout=ik_timeout, plan_frame=SCENE_FRAME)
             if right is None or not all(name in right for name in ARM_JOINTS[6:]):
-                self.get_logger().warning(f"{group} {seed_label}右臂 IK 失败")
+                self.get_logger().warning(f"{group} 固定初值右臂 IK 失败")
                 continue
             target.update({name: right[name] for name in ARM_JOINTS[6:]})
-            yield group, names, target, f"{group} {seed_label}"
+            yield group, names, target, f"{group} 固定初值"
 
     def pregrasp_candidates(self, current, pregrasp):
         if self.fixed_seed:
@@ -2687,8 +2697,9 @@ class BoxNode(Node):
             return None
         panels = forward_side_panels(command)
         removals = [CollisionObject(id=p.id, operation=CollisionObject.REMOVE) for p in panels]
-        arm_seed = None if command in CURRENT_ARM_PRESETS else FORWARD_ARM_SEED
-        candidates = iter(self.fixed_pregrasp_candidates(current, ready, arm_seed))
+        body_only = command in FORWARD_BODY_PRESETS
+        seed = FORWARD_BODY_SEED if body_only else FORWARD_ARM_SEED
+        candidates = iter(self.fixed_pregrasp_candidates(current, ready, seed, body_only=body_only))
         # 候选生成器按需调用 IK。每次尝试下一构型前先恢复侧板。
         while True:
             try:
@@ -3030,7 +3041,7 @@ def main():
             return node.align_mobile(confirm_motion)
         elif command == "9":
             return node.align_mobile(confirm_motion, aruco=True)
-        elif command in FORWARD_Z_PRESETS or command in CURRENT_ARM_PRESETS:
+        elif command in FORWARD_Z_PRESETS or command in FORWARD_BODY_PRESETS:
             return node.forward_box(command, confirm_motion)
         elif command in PANEL_COMMANDS:
             return node.add_forward_panels(PANEL_COMMANDS[command])
@@ -3050,7 +3061,7 @@ def main():
     confirm_motion = confirm if options.interactive else None
     try:
         while rclpy.ok():
-            print("输入 1 头部 0.785 rad、腰部和升降归零后识别，2 规划抱箱，3 添加 76 cm 桌板，26 添加 72 cm 桌板，27 添加 60 cm 桌板，4 规划抱箱（高位松爪），5 头部 0.785 rad、腰部归零、升降至 0.15 m 后识别，6 固定初值抱箱（低位松爪），7 底盘相对移动，8 AprilTag 对齐底盘，9 ArUco 对齐底盘，10/11 固定初值向前搬箱（起始高度 0.983/0.688 m），12 添加双层侧板，13 添加单层侧板，14 固定初值抱箱（高位松爪），15/16、17/18、19/20 当前双臂初值向前搬箱（起始高度 0.983/0.688 m，高度参数依次为 "
+            print("输入 1 头部 0.785 rad、腰部和升降归零后识别，2 规划抱箱，3 添加 76 cm 桌板，26 添加 72 cm 桌板，27 添加 60 cm 桌板，4 规划抱箱（高位松爪），5 头部 0.785 rad、腰部归零、升降至 0.15 m 后识别，6 固定初值抱箱（低位松爪），7 底盘相对移动，8 AprilTag 对齐底盘，9 ArUco 对齐底盘，10/11 固定初值向前搬箱（起始高度 0.983/0.688 m），12 添加双层侧板，13 添加单层侧板，14 固定初值抱箱（高位松爪），15/16、17/18、19/20 固定初值躯干联动向前搬箱（起始高度 0.983/0.688 m，高度参数依次为 "
                   f"{FORWARD_HEIGHT_M:.3f}、{FORWARD_HEIGHT_OVERRIDES_M['17']:.3f}、{FORWARD_HEIGHT_OVERRIDES_M['19']:.3f} m），21 腰部和升降归零，22 ArUco 底盘同步对齐，"
                   "23/24/25 后退 35 cm 再旋转 +90°/-90°/-180°，0 清除，q 退出。支持批量输入 1-4 或 8,5,3,1：", end="", flush=True)
             command = read_command()
