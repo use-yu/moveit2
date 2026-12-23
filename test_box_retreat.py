@@ -356,7 +356,7 @@ class ForwardBoxTests(unittest.TestCase):
 
 class BackupTurnTests(unittest.TestCase):
     def test_distance_steering_and_angle(self):
-        for command, degrees in (("23", 90), ("24", -90), ("25", -180)):
+        for command, degrees in (("23", 90), ("24", -90), ("25", 180)):
             node = Mock()
             node.run_alignment_segment.side_effect = b.BoxNode.run_alignment_segment.__get__(node)
             now = 0.
@@ -377,10 +377,27 @@ class BackupTurnTests(unittest.TestCase):
             self.assertEqual(t, sent[stop][0])
             self.assertAlmostEqual(steer.angular.z, np.sign(degrees)*.001)
             self.assertAlmostEqual(sent[stop+2][0] - t, 2.5)
-            turn = sent[stop+2:-1]
+            turn_stop = next(i for i in range(stop+2, len(sent)) if sent[i][1] == b.Twist())
+            turn = sent[stop+2:turn_stop]
             self.assertTrue(all(m.linear == b.Vector3() for _, m in turn))
             self.assertAlmostEqual(sum(m.angular.z for _, m in turn)/b.MOBILE_SPEED_RATE_HZ, np.deg2rad(degrees))
             self.assertEqual(sent[-1][1], b.Twist())
+            if command == "25":
+                t, steer = sent[turn_stop+1]
+                self.assertEqual(t, sent[turn_stop][0])
+                self.assertAlmostEqual(steer.linear.y, .001)
+                right = sent[turn_stop+2:-1]
+                self.assertAlmostEqual(right[0][0] - t, 2.5)
+                self.assertTrue(all(m.linear.y > 0 and not m.linear.x and not m.angular.z for _, m in right))
+                self.assertAlmostEqual(sum(m.linear.y for _, m in right)/b.MOBILE_SPEED_RATE_HZ, .60)
+            else:
+                self.assertEqual(turn_stop, len(sent)-1)
+
+    def test_failed_turn_skips_right_move(self):
+        node = Mock()
+        node.run_alignment_segment.side_effect = [True, False]
+        self.assertFalse(b.BoxNode.backup_and_turn(node, "25"))
+        self.assertEqual([c.args[0] for c in node.run_alignment_segment.call_args_list], ["x", "yaw"])
 
     def test_abort_before_turn(self):
         node = Mock()
@@ -393,9 +410,33 @@ class BackupTurnTests(unittest.TestCase):
 
 class AlignmentTests(unittest.TestCase):
     def alignment_node(self, marker_id=0):
-        node = Mock(marker_id=marker_id)
+        node = Mock(marker_id=marker_id, sim=False)
+        node.read_head_position.return_value = .285
         node.read_alignment_marker.side_effect = b.BoxNode.read_alignment_marker.__get__(node)
         return node
+
+    def test_head_arrives_before_alignment_observation(self):
+        for aruco in (False, True):
+            node = self.alignment_node()
+            node.read_head_position.side_effect = [.785, .285]
+            rotation = Rotation.from_euler("z", -np.pi/2) if aruco else Rotation.from_euler("x", np.pi)
+            marker = b.make_pose([.6, 0., .8], rotation)
+            def observe(*args):
+                node.head_publisher.publish.assert_called_once_with(b.Float32(data=.285))
+                self.assertEqual([c.args for c in node.read_head_position.call_args_list], [(), (.285,)])
+                return (22 if aruco else 0), marker
+            node.read_alignment_marker.side_effect = observe
+            self.assertTrue(b.BoxNode.align_mobile(node, aruco=aruco))
+            self.assertEqual(node.read_alignment_marker.call_count, 3)
+
+    def test_alignment_head_failure_or_cancel_stops_before_vision(self):
+        for readings, accepted, sends in (([None], True, 0), ([.785, None], True, 1), ([.785], False, 0)):
+            node = self.alignment_node()
+            node.read_head_position.side_effect = readings
+            self.assertFalse(b.BoxNode.align_mobile(node, lambda _: accepted))
+            self.assertEqual(node.head_publisher.publish.call_count, sends)
+            node.read_alignment_marker.assert_not_called()
+            node.run_alignment_segment.assert_not_called()
 
     def test_current_base_coordinates(self):
         for angle in (-0.5, 0., 0.3):
@@ -424,6 +465,8 @@ class AlignmentTests(unittest.TestCase):
         self.assertEqual([c.args for c in detect.call_args_list],
                          [(node, ids, "/aruco_poses") for ids in ((22, 23), (23,), (23,))])
         self.assertEqual(node.read_joints.call_count, 3)
+        node.read_head_position.assert_called_once_with()
+        node.head_publisher.publish.assert_not_called()
         node.select_marker.assert_not_called()
         calls = node.run_alignment_segment.call_args_list
         self.assertEqual([c.args[0] for c in calls], ["yaw", "y", "x"])
@@ -431,7 +474,7 @@ class AlignmentTests(unittest.TestCase):
 
     def test_combined_aruco_endpoint_and_timing(self):
         for angle in (-.7, 0., .35, 1.5):
-            node = Mock()
+            node = Mock(sim=False)
             marker = b.make_pose([.85, -.16, .8], Rotation.from_euler("z", angle - np.pi/2))
             node.read_alignment_marker.return_value = (23, marker)
             node.run_alignment_segment.side_effect = b.BoxNode.run_alignment_segment.__get__(node)
@@ -446,6 +489,7 @@ class AlignmentTests(unittest.TestCase):
             with patch.object(b, "monotonic", side_effect=lambda: now), patch.object(b.rclpy, "ok", return_value=True):
                 self.assertTrue(b.BoxNode.align_mobile(node, aruco=True, simultaneous=True))
             node.read_alignment_marker.assert_called_once_with(True, None)
+            node.read_head_position.assert_not_called()
             node.run_alignment_segment.assert_called_once()
             self.assertEqual(sent[-1][1], b.Twist())
             np.testing.assert_allclose([t for t, _ in sent], np.arange(len(sent))/b.MOBILE_SPEED_RATE_HZ)

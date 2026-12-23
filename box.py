@@ -12,8 +12,7 @@
 3,1,6,1,14,19,21,20,21
 
 全流程：
-8,3,5,6,1,14,23,9,27,19,21,20,21,5,6,1,14,24,9,26,17,21,18,21
-    1,6,1,14,25,9,27,19,21,20,21,5,6,1,14,23,8,3,15,21,16,21
+8,3,5,6,1,14,23,9,27,19,21,20,21,1,6,1,14,24,9,26,17,21,18,21, 5,6,1,14,25,9,27,19,21,20,21,1,6,1,14,23,8,3,15,21,16,21
 
 启动前先运行 MoveIt，并在当前终端加载 ROS 2 和工作空间环境：
   source /opt/ros/humble/setup.bash
@@ -32,11 +31,11 @@
 2 规划并执行抱箱，3 添加 76 cm 桌板，26 添加 72 cm 桌板，27 添加 60 cm 桌板，4 按高位松爪高度规划并执行抱箱，0 清除障碍物，q 退出。
 6、14 用固定 IK 初值抱箱，分别低位、高位松爪。2、4、6、14 放箱后双臂张开即结束，不移动底盘或返程。
 7 单次底盘相对移动，输入方向和正数（平移默认米，可写 cm，旋转用度），回车直接发送。
-8 以 AprilTag 的 -Y 轴对齐，9 以 /aruco_poses 中 22、23 号 ArUco 的 -X 轴对齐。
+8、9 先确认头部到达 0.285 rad，再读取标签。8 以 AprilTag 的 -Y 轴对齐，9 以 /aruco_poses 中 22、23 号 ArUco 的 -X 轴对齐。
 两者均在旋转、横移、前后移动前分别识别同一标签，按最新基坐标计算本段动作。9 始终订阅实际话题，--sim 也会发布速度。
 8、9 首轮横移后若标签 X 超过 1.6 m，先靠近至 1.6 m，再完整对齐一次。
 22 单次识别 ArUco，同步发送前后、横移和旋转速度，无转轮等待，目标与 9 相同。
-23、24、25 直接后退 35 cm，发送转向预指令并等待 2.5 s，再分别旋转 +90°、-90°、-180°。
+23、24、25 直接后退 35 cm，再分别旋转 +90°、-90°、+180°。25 转完后向车身右侧平移 60 cm。
 10、11 按基坐标系固定点向前搬箱，起始高度分别为 0.983 m 和 0.688 m，无需视觉识别。
 15/16、17/18、19/20 分别沿用 10、11 的动作，预备位直接使用固定的 14 关节初值求解 dual_arm_body。
 12、13 只添加输入 10、11 对应的双层、单层侧板。切换时替换原侧板，输入 0 清除所有障碍物。
@@ -120,8 +119,9 @@ HEAD_JOINT = "head_joint"
 HEAD_COMMAND_TOPIC = "/camera_motor_control/position"
 HEAD_FEEDBACK_TOPIC = "/driver_report/camera_motor_info"
 RECOGNITION_HEAD_RAD = 0.785  # 输入 1 和 5 的头部目标角
+ALIGN_HEAD_RAD = 0.485  # 输入 8 和 9 读取标签前的头部目标角（rad）
 HEAD_TOLERANCE_RAD = 0.005
-HEAD_WAIT_SEC = 10.0  # 腰部和升降到位后等待头部反馈的最长时间
+HEAD_WAIT_SEC = 10.0  # 等待头部到达目标角度的最长时间
 SCENE_FRAME = "moveit_base_link"
 TARGET_FRAMES = (SCENE_FRAME, "SJ", "YB")
 BOX_ID = "aruco_box"
@@ -273,9 +273,10 @@ MOBILE_SPEED_Y_MPS = -0.05
 MOBILE_SPEED_DURATION_SEC = 6
 MOBILE_SPEED_RATE_HZ = 10  # 底盘速度指令发布频率（Hz）
 BACKUP_DISTANCE_M = 0.35  # 输入 23～25 直接后退的距离（m）
-BACKUP_TURN_DEG = {"23": 90, "24": -90, "25": -180}  # 逆时针为正
+BACKUP_TURN_DEG = {"23": 90, "24": -90, "25": 180}  # 逆时针为正
+POST_TURN_RIGHT_M = 0.60  # 输入 25 转向后，沿车身右侧（-Y）移动的距离
 
-# 输入 8、9、22～25 共用速度参数。23～25 仅旋转前发送转轮预指令。
+# 输入 8、9、22～25 共用速度参数。23～25 在旋转及后续横移前发送转轮预指令。
 ALIGN_DISTANCE_M = 0.60     # 对齐后标签在底盘基坐标系中的目标 X（m）
 ALIGN_INTERMEDIATE_X_M = 1.60  # 输入 8、9 首轮横移后超过此距离，先靠近再对齐一次
 ALIGN_SPEED_MPS = 0.2      # 前后、左右平移速度上限（m/s）
@@ -2529,6 +2530,20 @@ class BoxNode(Node):
 
     def align_mobile(self, confirm=None, *, aruco=False, simultaneous=False):
         log = self.get_logger()
+        # 仅输入 8、9 在首轮采样前调整头部。输入 22 保持原有同步对齐流程。
+        if not simultaneous and not self.sim:
+            position = self.read_head_position()
+            if position is None:
+                return False
+            if abs(position - ALIGN_HEAD_RAD) > HEAD_TOLERANCE_RAD:
+                if confirm is not None and not confirm(f"按回车调整头部至 {ALIGN_HEAD_RAD:.3f} rad，q 取消："):
+                    return False
+                self.head_publisher.publish(Float32(data=ALIGN_HEAD_RAD))
+                log.info(f"已向 {HEAD_COMMAND_TOPIC} 发送头部目标 {ALIGN_HEAD_RAD:.3f} rad")
+                position = self.read_head_position(ALIGN_HEAD_RAD)
+                if position is None:
+                    return False
+            log.info(f"对齐前确认头部到位，实测 {position:.6f} rad")
         target_id = None
         started = False
         pending = ["xyyaw"] if simultaneous else ["yaw", "y", "x"]
@@ -2591,10 +2606,15 @@ class BoxNode(Node):
         try:
             backup = alignment_profile(-BACKUP_DISTANCE_M, ALIGN_SPEED_MPS, ALIGN_LINEAR_ACCEL, ALIGN_LINEAR_JERK)
             turn = alignment_profile(math.radians(angle), ALIGN_YAW_RADPS, ALIGN_YAW_ACCEL, ALIGN_YAW_JERK)
+            right = []
+            if command == "25":
+                right = alignment_profile(-POST_TURN_RIGHT_M, ALIGN_SPEED_MPS, ALIGN_LINEAR_ACCEL, ALIGN_LINEAR_JERK)
         except ValueError as error:
             log.error(str(error))
             return False
         label = f"底盘后退 {BACKUP_DISTANCE_M*100:g} cm，再旋转 {angle:+g}°"
+        if right:
+            label += f"，转完后向右平移 {POST_TURN_RIGHT_M*100:g} cm"
         if confirm is not None and not confirm(f"按回车执行{label}，q 取消："):
             return False
         if not self.mobile_speed_publisher.get_subscription_count():
@@ -2608,7 +2628,9 @@ class BoxNode(Node):
             return False
         if not self.run_alignment_segment("yaw", turn):
             return False
-        log.info("底盘后退和旋转指令已发完，无位置反馈")
+        if right and not self.run_alignment_segment("y", right):
+            return False
+        log.info(f"{label}，指令已发完，无位置反馈")
         return True
 
     def run_alignment_segment(self, axis, values, *, steer=True):
@@ -3063,7 +3085,7 @@ def main():
         while rclpy.ok():
             print("输入 1 头部 0.785 rad、腰部和升降归零后识别，2 规划抱箱，3 添加 76 cm 桌板，26 添加 72 cm 桌板，27 添加 60 cm 桌板，4 规划抱箱（高位松爪），5 头部 0.785 rad、腰部归零、升降至 0.15 m 后识别，6 固定初值抱箱（低位松爪），7 底盘相对移动，8 AprilTag 对齐底盘，9 ArUco 对齐底盘，10/11 固定初值向前搬箱（起始高度 0.983/0.688 m），12 添加双层侧板，13 添加单层侧板，14 固定初值抱箱（高位松爪），15/16、17/18、19/20 固定初值躯干联动向前搬箱（起始高度 0.983/0.688 m，高度参数依次为 "
                   f"{FORWARD_HEIGHT_M:.3f}、{FORWARD_HEIGHT_OVERRIDES_M['17']:.3f}、{FORWARD_HEIGHT_OVERRIDES_M['19']:.3f} m），21 腰部和升降归零，22 ArUco 底盘同步对齐，"
-                  "23/24/25 后退 35 cm 再旋转 +90°/-90°/-180°，0 清除，q 退出。支持批量输入 1-4 或 8,5,3,1：", end="", flush=True)
+                  "23/24/25 后退 35 cm 再旋转 +90°/-90°/+180°，25 转完后右移 60 cm，0 清除，q 退出。支持批量输入 1-4 或 8,5,3,1：", end="", flush=True)
             command = read_command()
             if command == "q":
                 break
