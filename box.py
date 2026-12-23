@@ -1,14 +1,19 @@
 #!/usr/bin/env python3
 """根据标签定位箱体，发布抓取 TF，并通过 MoveIt 规划和执行双臂抱箱动作。
 
+抓取和放置
 桌子：
-3,5,6,1,14,15,21,16,1
+3,5,6,1,14,15,21,16,21
 
 绿色：
-3,5,6,1,14,17,21,18,1
+3,5,6,1,14,17,21,18,21
 
-桌子：
-3,1,6,1,14,19,21,20,1
+蓝色：
+3,1,6,1,14,19,21,20,21
+
+全流程：
+8,3,5,6,1,14,23,9,27,19,21,20,21,5,6,1,14,24,9,26,17,21,18,21
+    1,6,1,14,25,9,27,19,21,20,21,5,6,1,14,23,8,3,15,21,16,21
 
 启动前先运行 MoveIt，并在当前终端加载 ROS 2 和工作空间环境：
   source /opt/ros/humble/setup.bash
@@ -24,7 +29,7 @@
 
 菜单：1 头部 0.785 rad、腰部和升降归零后识别，5 头部 0.785 rad、腰部归零、升降到 0.15 m 后识别。
 21 仅腰部和升降归零，不调整头部，不识别箱体。
-2 规划并执行抱箱，3 添加桌板，4 按高位松爪高度规划并执行抱箱，0 清除障碍物，q 退出。
+2 规划并执行抱箱，3 添加 76 cm 桌板，26 添加 72 cm 桌板，27 添加 60 cm 桌板，4 按高位松爪高度规划并执行抱箱，0 清除障碍物，q 退出。
 6、14 用固定 IK 初值抱箱，分别低位、高位松爪。2、4、6、14 放箱后双臂张开即结束，不移动底盘或返程。
 7 单次底盘相对移动，输入方向和正数（平移默认米，可写 cm，旋转用度），回车直接发送。
 8 以 AprilTag 的 -Y 轴对齐，9 以 /aruco_poses 中 22、23 号 ArUco 的 -X 轴对齐。
@@ -124,7 +129,8 @@ BOX_MARKER_TOPIC = "/g01_box_regions"
 TABLE_ID = "box_table"
 TABLE_SIZE_M = (0.70, 2.0, 0.07)  # X 进深、Y 长度、Z 厚度，沿 Y 居中
 TABLE_NEAR_X_M = 0.40  # 桌板近边在基坐标系中的 X 坐标
-TABLE_TOP_Z_M = 0.76   # 桌板上表面高度，基坐标系 Z=0 为地面
+TABLE_TOP_Z_M = 0.76   # 默认桌板上表面高度，基坐标系 Z=0 为地面
+TABLE_HEIGHTS_M = {"3": TABLE_TOP_Z_M, "26": 0.72, "27": 0.60}  # 共用同一桌板 ID，切换时替换
 TF_PUBLISH_PERIOD_SEC = 0.1
 # ===== 箱体与二维码配置（长度单位 m，角度单位 °）=====
 # 箱体局部坐标系的 X、Y、Z 尺寸和单侧保护量。
@@ -201,7 +207,7 @@ FORWARD_ARM_SEED = dict(zip(ARM_JOINTS, map(math.radians, (  # 输入 10、11 �
 TORSO_JOINTS = ("body_joint1", "body_joint2")
 PREGRASP_TORSO_SEED = {
     "body_joint1": 0.1,                 # 升降初值（m）
-    "body_joint2": math.radians(20.0),  # 腰部初值 +30°
+    "body_joint2": math.radians(30.0),  # 腰部初值 +30°
 }
 RECOGNITION_LIFT_M = {"1": 0.0, "5": 0.15}  # 升降绝对位置，腰部均为 0 rad
 BODY_JOINTS = ("base_joint1", "base_joint2", "body_joint1", "body_joint2", "head_joint")
@@ -263,8 +269,8 @@ BACKUP_TURN_DEG = {"23": 90, "24": -90, "25": -180}  # 逆时针为正
 # 输入 8、9、22～25 共用速度参数。23～25 仅旋转前发送转轮预指令。
 ALIGN_DISTANCE_M = 0.60     # 对齐后标签在底盘基坐标系中的目标 X（m）
 ALIGN_INTERMEDIATE_X_M = 1.60  # 输入 8、9 首轮横移后超过此距离，先靠近再对齐一次
-ALIGN_SPEED_MPS = 0.3      # 前后、左右平移速度上限（m/s）
-ALIGN_YAW_RADPS = 0.6      # 底盘旋转角速度上限（rad/s）
+ALIGN_SPEED_MPS = 0.2      # 前后、左右平移速度上限（m/s）
+ALIGN_YAW_RADPS = 0.5      # 底盘旋转角速度上限（rad/s）
 ALIGN_LINEAR_ACCEL = 0.50   # 平移加速度上限（m/s²）
 ALIGN_LINEAR_JERK = 1.0     # 平移加加速度上限（m/s³）
 ALIGN_YAW_ACCEL = 0.80      # 旋转角加速度上限（rad/s²）
@@ -2876,7 +2882,7 @@ class BoxNode(Node):
                                    f"{FORWARD_STACK_LAYERS[command]} 层，高 {height:.3f} m")
             return True
 
-    def add_table(self):
+    def add_table(self, top_z=TABLE_TOP_Z_M):
         if not self.scene_client.wait_for_service(timeout_sec=TIMEOUT_SEC):
             self.get_logger().error("MoveIt 的 apply_planning_scene 服务不可用")
             return
@@ -2884,13 +2890,13 @@ class BoxNode(Node):
         depth, width, thickness = TABLE_SIZE_M
         table = CollisionObject(id=TABLE_ID, operation=CollisionObject.ADD)
         table.header.frame_id = SCENE_FRAME
-        center = (TABLE_NEAR_X_M + depth / 2, 0.0, TABLE_TOP_Z_M - thickness / 2)
+        center = (TABLE_NEAR_X_M + depth / 2, 0.0, top_z - thickness / 2)
         table.pose = make_pose(center, Rotation.identity())
         table.primitives = [SolidPrimitive(type=SolidPrimitive.BOX, dimensions=list(TABLE_SIZE_M))]
         table.primitive_poses = [Pose(orientation=Quaternion(w=1.0))]
         if self.apply_scene(table):
             print(f"{GREEN}已添加桌板 [{SCENE_FRAME}] X={TABLE_NEAR_X_M:.2f}～{TABLE_NEAR_X_M + depth:.2f} m，"
-                  f"Y=±{width / 2:.2f} m，上表面 Z={TABLE_TOP_Z_M:.2f} m，厚度 {thickness:.2f} m{RESET}")
+                  f"Y=±{width / 2:.2f} m，上表面 Z={top_z:.2f} m，厚度 {thickness:.2f} m{RESET}")
             return True
 
     def clear_scene(self):
@@ -2949,9 +2955,9 @@ def parse_menu_commands(line):
     line = line.strip().replace("，", ",").removesuffix(",")
     result = []
     for part in line.split(","):
-        match = re.fullmatch(r"(2[0-5]|1[0-9]|[0-9])(?:\s*-\s*(2[0-5]|1[0-9]|[0-9]))?", part.strip())
+        match = re.fullmatch(r"(2[0-7]|1[0-9]|[0-9])(?:\s*-\s*(2[0-7]|1[0-9]|[0-9]))?", part.strip())
         if not match:
-            raise ValueError("请输入 0 到 25 的菜单编号，例如 1-4 或 8,5,3,1")
+            raise ValueError("请输入 0 到 27 的菜单编号，例如 1-4 或 8,5,3,1")
         first = int(match[1])
         last = int(match[2]) if match[2] else first
         if last < first:
@@ -3007,8 +3013,8 @@ def main():
                                 head_target=RECOGNITION_HEAD_RAD)
         elif command == "2":
             return node.pick_box(confirm_motion)
-        elif command == "3":
-            return node.add_table()
+        elif command in TABLE_HEIGHTS_M:
+            return node.add_table(TABLE_HEIGHTS_M[command])
         elif command == "4":
             return node.pick_box(confirm_motion, release_z_m=HIGH_RELEASE_Z_M)
         elif command == "6":
@@ -3044,7 +3050,7 @@ def main():
     confirm_motion = confirm if options.interactive else None
     try:
         while rclpy.ok():
-            print("输入 1 头部 0.785 rad、腰部和升降归零后识别，2 规划抱箱，3 添加桌板，4 规划抱箱（高位松爪），5 头部 0.785 rad、腰部归零、升降至 0.15 m 后识别，6 固定初值抱箱（低位松爪），7 底盘相对移动，8 AprilTag 对齐底盘，9 ArUco 对齐底盘，10/11 固定初值向前搬箱（起始高度 0.983/0.688 m），12 添加双层侧板，13 添加单层侧板，14 固定初值抱箱（高位松爪），15/16、17/18、19/20 当前双臂初值向前搬箱（起始高度 0.983/0.688 m，高度参数依次为 "
+            print("输入 1 头部 0.785 rad、腰部和升降归零后识别，2 规划抱箱，3 添加 76 cm 桌板，26 添加 72 cm 桌板，27 添加 60 cm 桌板，4 规划抱箱（高位松爪），5 头部 0.785 rad、腰部归零、升降至 0.15 m 后识别，6 固定初值抱箱（低位松爪），7 底盘相对移动，8 AprilTag 对齐底盘，9 ArUco 对齐底盘，10/11 固定初值向前搬箱（起始高度 0.983/0.688 m），12 添加双层侧板，13 添加单层侧板，14 固定初值抱箱（高位松爪），15/16、17/18、19/20 当前双臂初值向前搬箱（起始高度 0.983/0.688 m，高度参数依次为 "
                   f"{FORWARD_HEIGHT_M:.3f}、{FORWARD_HEIGHT_OVERRIDES_M['17']:.3f}、{FORWARD_HEIGHT_OVERRIDES_M['19']:.3f} m），21 腰部和升降归零，22 ArUco 底盘同步对齐，"
                   "23/24/25 后退 35 cm 再旋转 +90°/-90°/-180°，0 清除，q 退出。支持批量输入 1-4 或 8,5,3,1：", end="", flush=True)
             command = read_command()

@@ -64,8 +64,20 @@ class MenuBatchTests(unittest.TestCase):
         self.assertEqual(self.run_menu("23-25", node), ["backup_and_turn"] * 3)
         self.assertEqual([c.args[0] for c in node.backup_and_turn.call_args_list], ["23", "24", "25"])
 
+    def test_table_height_menu(self):
+        node = Mock()
+        node.add_table.side_effect = b.BoxNode.add_table.__get__(node)
+        self.run_menu("3,26-27", node)
+        self.assertEqual(node.apply_scene.call_count, 3)
+        for call, top in zip(node.apply_scene.call_args_list, (.76, .72, .60)):
+            table, = call.args
+            self.assertEqual(table.id, b.TABLE_ID)
+            self.assertEqual(table.operation, b.CollisionObject.ADD)
+            np.testing.assert_allclose(table.primitives[0].dimensions, [.70, 2., .07])
+            np.testing.assert_allclose(b.position_xyz(table.pose), [.75, 0., top - .035])
+
     def test_invalid_batch_runs_nothing(self):
-        self.assertEqual(self.run_menu("1,26\n3,4-2\n8,,1\n0,q", Mock()), [])
+        self.assertEqual(self.run_menu("1,28\n3,4-2\n8,,1\n0,q", Mock()), [])
 
     def test_failure_cancels_only_current_batch(self):
         node = Mock()
@@ -317,7 +329,7 @@ class ForwardBoxTests(unittest.TestCase):
             b.main()
         self.assertEqual([c.args[1] for c in node._pick_box.call_args_list],
                          [b.RELEASE_Z_M, b.HIGH_RELEASE_Z_M, b.RELEASE_Z_M, b.HIGH_RELEASE_Z_M])
-        node.add_table.assert_called_once_with()
+        node.add_table.assert_called_once_with(.76)
         self.assertEqual([c.kwargs.get("fixed_seed", False) for c in node.pick_box.call_args_list],
                          [False, False, True, True])
         node.move_mobile_after_placement.assert_not_called()
