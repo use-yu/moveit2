@@ -116,10 +116,10 @@ class ForwardBoxTests(unittest.TestCase):
         node.forward_box.assert_not_called()
         node.execute_trajectory.assert_not_called()
 
-    def test_panels_cover_preparation_and_retry_only(self):
+    def test_forward_failure_tries_distinct_sampled_preparation(self):
         node = Mock()
         current = {"joint": 0.}
-        ready, moves = b.forward_box_targets("10")
+        ready, moves = b.forward_box_targets("20")
         active = set()
         def scene(*objects):
             self.assertEqual(len(objects), 2)
@@ -130,7 +130,7 @@ class ForwardBoxTests(unittest.TestCase):
                     active.remove(obj.id)
             return True
         def candidates(*args):
-            for value in (1., 2.):
+            for value in (1., 2., 3.):
                 self.assertEqual(len(active), 2)
                 yield "dual_arm", ["joint"], {"joint": value}, "test"
         def preparation(*args):
@@ -143,21 +143,42 @@ class ForwardBoxTests(unittest.TestCase):
             self.assertFalse(active)
             return None if node.plan_box_transfers.call_count == 1 else ["ok"]
         node.apply_scene.side_effect = scene
-        node.fixed_pregrasp_candidates.side_effect = candidates
+        node.fixed_pregrasp_candidates.return_value = [("dual_arm", ["joint"], {"joint": 1.}, "first")]
+        node.pregrasp_candidates.side_effect = candidates
         node.plan_joint_motion.side_effect = preparation
         node.validate_path.side_effect = validate
         node.plan_box_transfers.side_effect = transfers
         with patch.object(b, "trajectory_state", return_value=current):
-            plan = b.BoxNode.plan_forward_box(node, "10", current, ready, moves)
+            plan = b.BoxNode.plan_forward_box(node, "20", current, ready, moves)
         self.assertEqual(plan[1], ["ok"])
+        self.assertEqual([c.args[1]["joint"] for c in node.plan_joint_motion.call_args_list], [1., 2.])
+        self.assertEqual(node.plan_box_transfers.call_count, 2)
         self.assertEqual(node.apply_scene.call_count, 4)
         self.assertFalse(active)
+
+    def test_forward_failure_does_not_retry_previous_segments(self):
+        node = Mock()
+        ready, moves = b.forward_box_targets("20")
+
+        def candidates(start, starts, targets, synchronized):
+            self.assertTrue(synchronized)
+            if targets is moves[3][1]:  # 前移失败
+                return
+            yield b.RobotTrajectory()
+            self.fail("不应重新尝试已选定的前段轨迹")
+
+        node.cartesian_candidates.side_effect = candidates
+        with patch.object(b, "trajectory_state", return_value={}):
+            self.assertIsNone(b.BoxNode.plan_box_transfers(node, {}, ready, moves))
+        self.assertEqual(node.cartesian_candidates.call_count, 4)
+        self.assertIn(moves[3][0], node.get_logger().error.call_args.args[0])
 
     def test_panel_cleanup_and_failures(self):
         ready, moves = b.forward_box_targets("11")
         for add, remove in ((False, True), (True, False), (True, True)):
             node = Mock()
             node.apply_scene.side_effect = [add, remove]
+            node.pregrasp_candidates.return_value = []
             node.fixed_pregrasp_candidates.return_value = [("dual_arm", [], {}, "test")] if not remove else []
             self.assertIsNone(b.BoxNode.plan_forward_box(node, "11", {}, ready, moves))
             added, removed = node.apply_scene.call_args_list
@@ -248,9 +269,10 @@ class ForwardBoxTests(unittest.TestCase):
         node.plan_forward_box.side_effect = b.BoxNode.plan_forward_box.__get__(node)
         node.fixed_pregrasp_candidates.side_effect = b.BoxNode.fixed_pregrasp_candidates.__get__(node)
         node._solve_ik.return_value = None
+        node.pregrasp_candidates.return_value = []
         b.BoxNode.forward_box(node, "11")
         self.assertEqual(node._solve_ik.call_count, 2)
-        node.pregrasp_candidates.assert_not_called()
+        node.pregrasp_candidates.assert_called_once()
         node.plan_box_transfers.assert_not_called()
         node.execute_trajectory.assert_not_called()
         node.wait_for_claw.assert_not_called()

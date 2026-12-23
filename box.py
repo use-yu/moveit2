@@ -196,8 +196,8 @@ FORWARD_ARM_SEED = dict(zip(ARM_JOINTS, map(math.radians, (  # 输入 10、11 �
 )), strict=True))
 TORSO_JOINTS = ("body_joint1", "body_joint2")
 PREGRASP_TORSO_SEED = {
-    "body_joint1": 0.0,                 # 升降初值（m）
-    "body_joint2": math.radians(0.0),  # 腰部初值 +30°
+    "body_joint1": 0.1,                 # 升降初值（m）
+    "body_joint2": math.radians(20.0),  # 腰部初值 +30°
 }
 RECOGNITION_LIFT_M = {"1": 0.0, "5": 0.15}  # 升降绝对位置，腰部均为 0 rad
 BODY_JOINTS = ("base_joint1", "base_joint2", "body_joint1", "body_joint2", "head_joint")
