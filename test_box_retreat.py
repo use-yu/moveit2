@@ -54,8 +54,13 @@ class MenuBatchTests(unittest.TestCase):
         self.assertEqual(self.run_menu("21,20", node), ["move_to_recognition"])
         self.assertEqual(b.parse_menu_commands("20-21"), ["20", "21"])
 
+    def test_combined_aruco_menu(self):
+        node = Mock()
+        self.assertEqual(self.run_menu("21-22", node), ["move_to_recognition", "align_mobile"])
+        node.align_mobile.assert_called_once_with(None, aruco=True, simultaneous=True)
+
     def test_invalid_batch_runs_nothing(self):
-        self.assertEqual(self.run_menu("1,22\n3,4-2\n8,,1\n0,q", Mock()), [])
+        self.assertEqual(self.run_menu("1,23\n3,4-2\n8,,1\n0,q", Mock()), [])
 
     def test_failure_cancels_only_current_batch(self):
         node = Mock()
@@ -316,16 +321,21 @@ class ForwardBoxTests(unittest.TestCase):
 
 
 class AlignmentTests(unittest.TestCase):
-    def test_rotation_and_new_base_coordinates(self):
+    def alignment_node(self, marker_id=0):
+        node = Mock(marker_id=marker_id)
+        node.read_alignment_marker.side_effect = b.BoxNode.read_alignment_marker.__get__(node)
+        return node
+
+    def test_current_base_coordinates(self):
         for angle in (-0.5, 0., 0.3):
             yaw = Rotation.from_euler("z", angle)
-            marker = b.make_pose(yaw.apply([.62, -.12, .8]), yaw * Rotation.from_euler("x", 170, degrees=True))
-            np.testing.assert_allclose(b.alignment_offsets(marker), [angle, -.12, .17], atol=1e-12)
+            marker = b.make_pose([.62, -.12, .8], yaw * Rotation.from_euler("x", 170, degrees=True))
+            np.testing.assert_allclose(b.alignment_offsets(marker), [angle, -.12, .02], atol=1e-12)
         with self.assertRaises(ValueError):
             b.alignment_offsets(b.make_pose([.5, 0., .8], Rotation.from_euler("x", 90, degrees=True)))
 
     def test_aruco_alignment(self):
-        node = Mock(marker_id=0)
+        node = self.alignment_node()
         node.marker_transforms.side_effect = lambda *args: b.BoxNode.marker_transforms(node, *args)
         node.read_joints.return_value = {b.HEAD_JOINT: 0.}
         identity = b.make_pose([0, 0, 0], Rotation.identity())
@@ -334,17 +344,64 @@ class AlignmentTests(unittest.TestCase):
         yaw = Rotation.from_euler("z", -.3)
         position = yaw.apply([.51, -.12, .8]) - camera[:3, 3]
         marker = b.make_pose(position, yaw * Rotation.from_euler("z", -np.pi/2))
-        with patch.object(b, "read_marker_poses", return_value={22: identity, 23: marker}) as detect, \
+        second = b.make_pose([.56, -.12, .6], Rotation.from_euler("z", -np.pi/2 + .08))
+        third = b.make_pose([.41, .01, .6], Rotation.from_euler("z", -np.pi/2 - .04))
+        frames = [{22: identity, 23: marker}, {23: second}, {23: third}]
+        with patch.object(b, "read_marker_poses", side_effect=frames) as detect, \
                 patch.object(b, "load_extrinsics", return_value=(camera, 0.)):
             self.assertTrue(b.BoxNode.align_mobile(node, aruco=True))
-        detect.assert_called_once_with(node, (22, 23), "/aruco_poses")
+        self.assertEqual([c.args for c in detect.call_args_list],
+                         [(node, ids, "/aruco_poses") for ids in ((22, 23), (23,), (23,))])
+        self.assertEqual(node.read_joints.call_count, 3)
         node.select_marker.assert_not_called()
         calls = node.run_alignment_segment.call_args_list
         self.assertEqual([c.args[0] for c in calls], ["yaw", "y", "x"])
-        np.testing.assert_allclose([sum(c.args[1])/b.MOBILE_SPEED_RATE_HZ for c in calls], [-.3, -.12, .06])
+        np.testing.assert_allclose([sum(c.args[1])/b.MOBILE_SPEED_RATE_HZ for c in calls], [-.3, -.12, -.09])
+
+    def test_combined_aruco_endpoint_and_timing(self):
+        for angle in (-.7, 0., .35, 1.5):
+            node = Mock()
+            marker = b.make_pose([.85, -.16, .8], Rotation.from_euler("z", angle - np.pi/2))
+            node.read_alignment_marker.return_value = (23, marker)
+            node.run_alignment_segment.side_effect = b.BoxNode.run_alignment_segment.__get__(node)
+            sent = []
+            now = 0.
+            def wait(dt):
+                nonlocal now
+                now += dt
+                return True
+            node.spin_for.side_effect = wait
+            node.mobile_speed_publisher.publish.side_effect = lambda msg: sent.append((now, msg))
+            with patch.object(b, "monotonic", side_effect=lambda: now), patch.object(b.rclpy, "ok", return_value=True):
+                self.assertTrue(b.BoxNode.align_mobile(node, aruco=True, simultaneous=True))
+            node.read_alignment_marker.assert_called_once_with(True, None)
+            node.run_alignment_segment.assert_called_once()
+            self.assertEqual(sent[-1][1], b.Twist())
+            np.testing.assert_allclose([t for t, _ in sent], np.arange(len(sent))/b.MOBILE_SPEED_RATE_HZ)
+            # 按车身速度积分，验证最终标签在车身正前方，且横向和角度误差为零。
+            position, heading = 0j, 0.
+            for (t, msg), (end, _) in zip(sent, sent[1:]):
+                velocity = -complex(msg.linear.x, msg.linear.y)
+                self.assertLessEqual(abs(velocity), b.ALIGN_SPEED_MPS + 1e-10)
+                self.assertLessEqual(abs(msg.angular.z), b.ALIGN_YAW_RADPS + 1e-10)
+                if angle:
+                    self.assertTrue(msg.linear.x and msg.linear.y and msg.angular.z)
+                turn = msg.angular.z * (end - t)
+                position += velocity * np.exp(1j * (heading + turn/2)) * np.sinc(turn/(2*np.pi)) * (end - t)
+                heading += turn
+            self.assertAlmostEqual(heading, angle)
+            self.assertAlmostEqual((.85 - .16j - position) * np.exp(-1j * heading), .60)
+
+    def test_combined_aruco_no_motion_or_cancel(self):
+        node = Mock()
+        for x in (.6, .8):
+            marker = b.make_pose([x, 0., .8], Rotation.from_euler("z", -np.pi/2))
+            node.read_alignment_marker.return_value = (22, marker)
+            self.assertEqual(b.BoxNode.align_mobile(node, lambda _: False, aruco=True, simultaneous=True), x == .6)
+        node.run_alignment_segment.assert_not_called()
 
     def test_aruco_missing_or_vertical_axis(self):
-        node = Mock()
+        node = self.alignment_node()
         with patch.object(b, "read_marker_poses", return_value={}):
             self.assertFalse(b.BoxNode.align_mobile(node, aruco=True))
         node.run_alignment_segment.assert_not_called()
@@ -362,10 +419,14 @@ class AlignmentTests(unittest.TestCase):
             self.assertLessEqual(max(abs(np.diff(samples, 2))) * b.MOBILE_SPEED_RATE_HZ**2, 1.)
 
     def test_timed_commands(self):
-        node = Mock(marker_id=1)
+        node = self.alignment_node(1)
         yaw = Rotation.from_euler("z", .3)
         marker = b.make_pose(yaw.apply([.51, -.12, .8]), yaw * Rotation.from_euler("x", np.pi))
-        node.detect_box_poses.return_value = ({b.SCENE_FRAME: (marker, None)}, {}, {})
+        second = b.make_pose([.67, -.12, .8], Rotation.from_euler("x", np.pi))
+        third = b.make_pose([.51, .03, .8], Rotation.from_euler("x", np.pi))
+        node.detect_box_poses.side_effect = [
+            ({b.SCENE_FRAME: (pose, None)}, {}, {}) for pose in (marker, second, third)
+        ]
         node.run_alignment_segment.side_effect = lambda *args: b.BoxNode.run_alignment_segment(node, *args)
         now = 0.
         sent = []
@@ -378,8 +439,8 @@ class AlignmentTests(unittest.TestCase):
             (now, np.array([m.angular.z, m.linear.y, m.linear.x])))
         with patch.object(b, "monotonic", side_effect=lambda: now), patch.object(b.rclpy, "ok", return_value=True):
             self.assertTrue(b.BoxNode.align_mobile(node))
-        node.detect_box_poses.assert_called_once_with()
-        for index, distance in enumerate([.3, .12, -.06]):
+        self.assertEqual([c.kwargs["target_id"] for c in node.detect_box_poses.call_args_list], [None, 1, 1])
+        for index, distance in enumerate([.3, .12, .09]):
             start, steer = sent.pop(0)
             self.assertAlmostEqual(steer[index], np.sign(distance) * .001)
             self.assertAlmostEqual(sent[0][0] - start, 2.5)
@@ -391,8 +452,79 @@ class AlignmentTests(unittest.TestCase):
             np.testing.assert_allclose(total, np.eye(3)[index] * distance, atol=1e-10)
         self.assertFalse(sent)
 
+    def test_observations_interleaved_and_stop_on_loss(self):
+        marker = b.make_pose([.65, .12, .8], Rotation.from_euler("z", .2) * Rotation.from_euler("x", np.pi))
+        for count in (1, 2, 3):
+            node = self.alignment_node()
+            events = []
+            def observe(aruco, target_id):
+                events.append("read")
+                return (1, marker) if events.count("read") <= count else None
+            node.read_alignment_marker.side_effect = observe
+            node.run_alignment_segment.side_effect = lambda axis, values: events.append(axis) or True
+            confirm = Mock(return_value=True)
+            self.assertEqual(b.BoxNode.align_mobile(node, confirm), count == 3)
+            self.assertEqual(events, ["read", "yaw", "read", "y", "read", "x"][:count*2+1])
+            confirm.assert_called_once()
+
+    def test_far_alignment_uses_new_measurements_for_one_extra_pass(self):
+        for aruco in (False, True):
+            node = Mock()
+            tag = 22 if aruco else 0
+            base = Rotation.from_euler("z", -np.pi/2) if aruco else Rotation.from_euler("x", np.pi)
+            observations = [(1.4, 0., .2), (1.5, -.1, 0.), (2.1, 0., 0.),
+                            (1.6, 0., -.05), (1.58, .04, 0.), (1.62, 0., 0.)]
+            node.read_alignment_marker.side_effect = [
+                (tag, b.make_pose([x, y, .8], Rotation.from_euler("z", angle) * base))
+                for x, y, angle in observations
+            ]
+            confirm = Mock(return_value=True)
+            self.assertTrue(b.BoxNode.align_mobile(node, confirm, aruco=aruco))
+            confirm.assert_called_once()
+            self.assertEqual([c.args for c in node.read_alignment_marker.call_args_list],
+                             [(aruco, None)] + [(aruco, tag)] * 5)
+            calls = node.run_alignment_segment.call_args_list
+            self.assertEqual([c.args[0] for c in calls], ["yaw", "y", "x"] * 2)
+            np.testing.assert_allclose([sum(c.args[1])/b.MOBILE_SPEED_RATE_HZ for c in calls],
+                                       [.2, -.1, .5, -.05, .04, 1.02])
+
+    def test_alignment_threshold_and_lost_marker_after_approach(self):
+        for x in (1.6, 2.0):
+            node = Mock()
+            node.read_alignment_marker.side_effect = [
+                (0, b.make_pose([distance, 0., .8], Rotation.from_euler("x", np.pi)))
+                for distance in (2.2, 2.1, x)
+            ] + [None]
+            self.assertEqual(b.BoxNode.align_mobile(node), x == 1.6)
+            node.run_alignment_segment.assert_called_once()
+            axis, values = node.run_alignment_segment.call_args.args
+            self.assertEqual(axis, "x")
+            self.assertAlmostEqual(sum(values)/b.MOBILE_SPEED_RATE_HZ, 1.0 if x == 1.6 else .4)
+
+    def test_zero_yaw_and_y_still_refresh_x(self):
+        node = self.alignment_node()
+        node.read_alignment_marker.side_effect = [
+            (0, b.make_pose([x, y, .8], Rotation.from_euler("x", np.pi)))
+            for x, y in ((.7, .1), (.6, 0.), (.4, 0.))
+        ]
+        self.assertTrue(b.BoxNode.align_mobile(node))
+        node.run_alignment_segment.assert_called_once()
+        axis, values = node.run_alignment_segment.call_args.args
+        self.assertEqual(axis, "x")
+        self.assertAlmostEqual(sum(values) / b.MOBILE_SPEED_RATE_HZ, -.20)
+
+    def test_no_x_motion_at_target_distance(self):
+        node = self.alignment_node()
+        node.read_alignment_marker.side_effect = [
+            (0, b.make_pose([x, 0., .8], Rotation.from_euler("x", np.pi)))
+            for x in (.72, .65, .60)
+        ]
+        self.assertTrue(b.BoxNode.align_mobile(node))
+        self.assertEqual(node.read_alignment_marker.call_count, 3)
+        node.run_alignment_segment.assert_not_called()
+
     def test_cancel_or_lost_vision(self):
-        node = Mock(marker_id=0)
+        node = self.alignment_node()
         marker = b.make_pose([.55, .1, .9], Rotation.from_euler("x", np.pi))
         for result in (None, ({b.SCENE_FRAME: (marker, None)}, {}, {})):
             node.detect_box_poses.return_value = result

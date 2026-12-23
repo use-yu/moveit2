@@ -28,7 +28,9 @@
 6、14 用固定 IK 初值抱箱，分别低位、高位松爪。2、4、6、14 放箱后双臂张开即结束，不移动底盘或返程。
 7 单次底盘相对移动，输入方向和正数（平移默认米，可写 cm，旋转用度），回车直接发送。
 8 以 AprilTag 的 -Y 轴对齐，9 以 /aruco_poses 中 22、23 号 ArUco 的 -X 轴对齐。
-两者均先旋转再横移、前后移动。9 始终订阅实际话题，--sim 也会发布速度。
+两者均在旋转、横移、前后移动前分别识别同一标签，按最新基坐标计算本段动作。9 始终订阅实际话题，--sim 也会发布速度。
+8、9 首轮横移后若标签 X 超过 1.6 m，先靠近至 1.6 m，再完整对齐一次。
+22 单次识别 ArUco，同步发送前后、横移和旋转速度，无转轮等待，目标与 9 相同。
 10、11 按基坐标系固定点向前搬箱，起始高度分别为 0.983 m 和 0.688 m，无需视觉识别。
 15/16、17/18、19/20 分别沿用 10、11 的动作，以当前双臂关节角作为预备位逆解初值。
 12、13 只添加输入 10、11 对应的双层、单层侧板。切换时替换原侧板，输入 0 清除所有障碍物。
@@ -253,11 +255,12 @@ MANUAL_MOVE_RESULT_TOPIC = MANUAL_MOVE_TOPIC + "_result"
 MANUAL_MOVE_TIMEOUT_SEC = 120.0
 MOBILE_SPEED_Y_MPS = -0.05
 MOBILE_SPEED_DURATION_SEC = 6
-MOBILE_SPEED_RATE_HZ = 10  # 速度指令发布频率（Hz），输入 8、9 和抱箱后横移共用
+MOBILE_SPEED_RATE_HZ = 10  # 速度指令发布频率（Hz），输入 8、9、22 和抱箱后横移共用
 
-# 以下参数用于输入 8、9 的二维码对齐，短距离运动会自动降低峰值速度。
-ALIGN_DISTANCE_M = 0.45     # 对齐后二维码在基坐标系中的目标 X 坐标（m）
-ALIGN_SPEED_MPS = 0.2      # 前后、左右平移速度上限（m/s）
+# 输入 8、9、22 共用对齐参数，只有 8、9 发送转轮预指令。
+ALIGN_DISTANCE_M = 0.60     # 对齐后标签在底盘基坐标系中的目标 X（m）
+ALIGN_INTERMEDIATE_X_M = 1.60  # 输入 8、9 首轮横移后超过此距离，先靠近再对齐一次
+ALIGN_SPEED_MPS = 0.3      # 前后、左右平移速度上限（m/s）
 ALIGN_YAW_RADPS = 0.6      # 底盘旋转角速度上限（rad/s）
 ALIGN_LINEAR_ACCEL = 0.50   # 平移加速度上限（m/s²）
 ALIGN_LINEAR_JERK = 1.0     # 平移加加速度上限（m/s³）
@@ -961,15 +964,14 @@ def box_markers(collision):
 
 
 def alignment_offsets(marker, *, aruco=False):
-    """单次观测，假定底盘绕基坐标系原点旋转，返回实际所需 yaw、横移、纵移。"""
+    """返回本次观测在当前基坐标系下的 yaw、横移和纵移偏差。"""
     x, y, _ = position_xyz(marker)
     axis = [-1., 0., 0.] if aruco else [0., -1., 0.]
     dx, dy, _ = pose_rotation(marker).apply(axis)
     if not all(map(isfinite, (x, y, dx, dy))) or math.hypot(dx, dy) < 1e-6:
         raise ValueError("标签位置无效或对齐轴在基座 XY 平面上的投影过短")
     yaw = math.atan2(-dx, dy)  # 从基座 +Y 转向标签对齐轴的投影，逆时针为正
-    c, s = math.cos(yaw), math.sin(yaw)
-    return yaw, -s*x + c*y, c*x + s*y - ALIGN_DISTANCE_M
+    return yaw, y, x - ALIGN_DISTANCE_M
 
 
 def alignment_profile(distance, speed, accel, jerk):
@@ -990,6 +992,31 @@ def alignment_profile(distance, speed, accel, jerk):
     count = min(ticks, ceil(ramp_time / dt))
     ramp = [peak * (1 - math.cos(math.pi * (i + 0.5) / count)) / 2 for i in range(count)]
     return ramp + [peak] * (ticks - count) + ramp[::-1]
+
+
+def combined_alignment_profile(marker, yaw):
+    """按车身坐标系的恒定速度比例同步平移、旋转，共用一条平滑进度曲线。"""
+    x, y, _ = position_xyz(marker)
+    # 目标底盘原点在初始坐标系中的位置。最终朝向为 yaw，标签应在正前方。
+    dx = x - ALIGN_DISTANCE_M * math.cos(yaw)
+    dy = y - ALIGN_DISTANCE_M * math.sin(yaw)
+    # 车身随旋转改变方向。对平面刚体运动积分取逆，求车身系速度的积分。
+    half = yaw / 2
+    scale = half / math.sin(half) if half else 1.0
+    vx = scale * (math.cos(half) * dx + math.sin(half) * dy)
+    vy = scale * (-math.sin(half) * dx + math.cos(half) * dy)
+    length = math.hypot(vx, vy)
+    limits = []
+    if length >= 1e-9:
+        limits.append((ALIGN_SPEED_MPS / length, ALIGN_LINEAR_ACCEL / length, ALIGN_LINEAR_JERK / length))
+    if abs(yaw) >= 1e-9:
+        limits.append((ALIGN_YAW_RADPS / abs(yaw), ALIGN_YAW_ACCEL / abs(yaw), ALIGN_YAW_JERK / abs(yaw)))
+    if not limits:
+        return []
+    rates = alignment_profile(1., *(min(column) for column in zip(*limits)))
+    # 与分段对齐一致，底盘平移指令反向，旋转同向。
+    return [Twist(linear=Vector3(x=float(-vx * r), y=float(-vy * r)),
+                  angular=Vector3(z=float(yaw * r))) for r in rates]
 
 
 def alignment_twist(axis, speed):
@@ -1225,11 +1252,12 @@ class BoxNode(Node):
             return False
         return True
 
-    def detect_box_poses(self):
+    def detect_box_poses(self, *, target_id=None):
         if self.sim:
             detections = {SIM_MARKER_ID: make_pose(SIM_MARKER_XYZ_M, Rotation.from_rotvec(SIM_MARKER_ROTVEC_RAD))}
         else:
-            detections = read_marker_poses(self, self.marker_ids, MARKER_TOPIC)
+            ids = self.marker_ids if target_id is None else (target_id,)
+            detections = read_marker_poses(self, ids, MARKER_TOPIC)
         if not detections:
             return
         joints = self.read_joints()
@@ -2454,78 +2482,109 @@ class BoxNode(Node):
         finally:
             self.manual_move_results = None
 
-    def align_mobile(self, confirm=None, *, aruco=False):
-        log = self.get_logger()
+    def read_alignment_marker(self, aruco, target_id):
+        """每段单独采样，首次选定标签后只跟踪该 ID。"""
         if aruco:
-            # ArUco 只用于底盘对齐，无需箱体贴标标定，不切换抱箱标签。
-            detections = read_marker_poses(self, ARUCO_IDS, ARUCO_TOPIC)
+            ids = ARUCO_IDS if target_id is None else (target_id,)
+            detections = read_marker_poses(self, ids, ARUCO_TOPIC)
             if not detections:
-                return False
+                return None
             joints = self.read_joints()
             if joints is None:
-                return False
+                return None
             result = self.marker_transforms(detections, joints)
             if result is None:
-                return False
+                return None
             detected_id, transforms, _, _ = result
             matrix = transforms[detected_id]
-            marker = make_pose(matrix[:3, 3], Rotation.from_matrix(matrix[:3, :3]))
-        else:
-            previous_id = self.marker_id
-            try:
-                result = self.detect_box_poses()
-                detected_id = self.marker_id
-            finally:
-                self.select_marker(previous_id)
-            if result is None:
-                return False
-            marker = result[0][SCENE_FRAME][0]
+            return detected_id, make_pose(matrix[:3, 3], Rotation.from_matrix(matrix[:3, :3]))
+
+        previous_id = self.marker_id
         try:
-            yaw, lateral, forward = alignment_offsets(marker, aruco=aruco)
-            segments = [
-                ("yaw", alignment_profile(yaw, ALIGN_YAW_RADPS, ALIGN_YAW_ACCEL, ALIGN_YAW_JERK)),
-                ("y", alignment_profile(lateral, ALIGN_SPEED_MPS, ALIGN_LINEAR_ACCEL, ALIGN_LINEAR_JERK)),
-                ("x", alignment_profile(forward, ALIGN_SPEED_MPS, ALIGN_LINEAR_ACCEL, ALIGN_LINEAR_JERK)),
-            ]
-        except ValueError as error:
-            log.error(str(error))
-            return False
-        log.info(f"[{SCENE_FRAME}] 标签 {detected_id} XYZ={position_xyz(marker).round(4)} m，"
-                 f"计划旋转 {math.degrees(yaw):+.2f}°，再横移 {lateral:+.4f} m，前后 {forward:+.4f} m")
-        if not any(values for _, values in segments):
-            log.info("无需移动")
-            return True
-        if confirm is not None and not confirm("按回车执行底盘开环对齐，q 取消："):
-            return False
-        if not self.mobile_speed_publisher.get_subscription_count():
-            log.error(f"{MOBILE_SPEED_TOPIC} 无订阅端，未移动")
-            return False
-        # 底盘移动后，旧的抓取位姿不再适用。
-        self.box_collision = None
-        self.grasp_boxes.clear()
-        self.frame_poses.clear()
-        for axis, values in segments:
-            if values and not self.run_alignment_segment(axis, values):
+            result = self.detect_box_poses(target_id=target_id)
+            if result is None:
+                return None
+            return self.marker_id, result[0][SCENE_FRAME][0]
+        finally:
+            self.select_marker(previous_id)
+
+    def align_mobile(self, confirm=None, *, aruco=False, simultaneous=False):
+        log = self.get_logger()
+        target_id = None
+        started = False
+        pending = ["xyyaw"] if simultaneous else ["yaw", "y", "x"]
+        second_pass = False
+        while pending:
+            axis = pending.pop(0)
+            observation = self.read_alignment_marker(aruco, target_id)
+            if observation is None:
+                log.error(f"底盘 {axis} 段前识别失败，取消剩余对齐动作")
                 return False
-        log.info("对齐速度指令已发完，无位置反馈。抱箱前请重新输入 1 或 5 识别")
+            detected_id, marker = observation
+            if target_id is not None and detected_id != target_id:
+                log.error(f"目标标签 {target_id} 丢失，停止对齐")
+                return False
+            target_id = detected_id
+            try:
+                yaw, lateral, forward = alignment_offsets(marker, aruco=aruco)
+                # 只用首轮横移后的最新观测判断。第二轮直接到最终目标，避免反复靠近。
+                if axis == "x" and not second_pass and marker.position.x > ALIGN_INTERMEDIATE_X_M:
+                    forward = marker.position.x - ALIGN_INTERMEDIATE_X_M
+                    second_pass = True
+                    pending.extend(("yaw", "y", "x"))
+                    log.info(f"横移后标签 X={marker.position.x:.3f} m，先靠近至 "
+                             f"{ALIGN_INTERMEDIATE_X_M:.2f} m，再重新识别并对齐一次")
+                if simultaneous:
+                    values = combined_alignment_profile(marker, yaw)
+                elif axis == "yaw":
+                    values = alignment_profile(yaw, ALIGN_YAW_RADPS, ALIGN_YAW_ACCEL, ALIGN_YAW_JERK)
+                else:
+                    distance = lateral if axis == "y" else forward
+                    values = alignment_profile(distance, ALIGN_SPEED_MPS, ALIGN_LINEAR_ACCEL, ALIGN_LINEAR_JERK)
+            except ValueError as error:
+                log.error(str(error))
+                return False
+            log.info(f"[{SCENE_FRAME}] 标签 {detected_id} XYZ={position_xyz(marker).round(4)} m，"
+                     f"偏移 X={forward:+.4f} m，Y={lateral:+.4f} m，Yaw={math.degrees(yaw):+.2f}°，"
+                     f"本段 {axis}")
+            if not values:
+                continue
+            mode = "同步" if simultaneous else "分段"
+            if not started and confirm is not None and not confirm(f"按回车执行底盘{mode}对齐，q 取消："):
+                return False
+            if not self.mobile_speed_publisher.get_subscription_count():
+                log.error(f"{MOBILE_SPEED_TOPIC} 无订阅端，停止对齐")
+                return False
+            if not started:
+                # 底盘移动后，旧的抓取位姿不再适用。
+                self.box_collision = None
+                self.grasp_boxes.clear()
+                self.frame_poses.clear()
+                started = True
+            if not self.run_alignment_segment(axis, values):
+                return False
+        log.info("对齐速度指令已发完，无位置反馈。抱箱前请重新输入 1 或 5 识别" if started else "无需移动")
         return True
 
     def run_alignment_segment(self, axis, values):
         pub = self.mobile_speed_publisher
         dt = 1.0 / MOBILE_SPEED_RATE_HZ
-        self.get_logger().info(f"底盘 {axis} 转轮等待 {ALIGN_STEER_WAIT_SEC:g} s，"
+        combined = axis == "xyyaw"
+        wait = 0.0 if combined else ALIGN_STEER_WAIT_SEC
+        self.get_logger().info(f"底盘 {axis} 转轮等待 {wait:g} s，"
                                f"运动时长 {len(values)*dt:.2f} s，含加减速")
         try:
-            pub.publish(alignment_twist(axis, math.copysign(ALIGN_STEER_SPEED, values[0])))
-            if not self.spin_for(ALIGN_STEER_WAIT_SEC):
-                return False
+            if not combined:
+                pub.publish(alignment_twist(axis, math.copysign(ALIGN_STEER_SPEED, values[0])))
+                if not self.spin_for(wait):
+                    return False
             start = monotonic()
             for index, speed in enumerate(values):
                 deadline = start + (index + 1) * dt
                 if monotonic() >= deadline or not pub.get_subscription_count():
                     self.get_logger().error("底盘指令超时或订阅端断开，中止开环对齐")
                     return False
-                pub.publish(alignment_twist(axis, speed))
+                pub.publish(speed if combined else alignment_twist(axis, speed))
                 if not self.spin_for(deadline - monotonic()):
                     return False
             return True
@@ -2858,9 +2917,9 @@ def parse_menu_commands(line):
     line = line.strip().replace("，", ",").removesuffix(",")
     result = []
     for part in line.split(","):
-        match = re.fullmatch(r"(2[01]|1[0-9]|[0-9])(?:\s*-\s*(2[01]|1[0-9]|[0-9]))?", part.strip())
+        match = re.fullmatch(r"(2[0-2]|1[0-9]|[0-9])(?:\s*-\s*(2[0-2]|1[0-9]|[0-9]))?", part.strip())
         if not match:
-            raise ValueError("请输入 0 到 21 的菜单编号，例如 1-4 或 8,5,3,1")
+            raise ValueError("请输入 0 到 22 的菜单编号，例如 1-4 或 8,5,3,1")
         first = int(match[1])
         last = int(match[2]) if match[2] else first
         if last < first:
@@ -2941,6 +3000,8 @@ def main():
             return node.pick_box(confirm_motion, release_z_m=HIGH_RELEASE_Z_M, fixed_seed=True)
         elif command == "21":
             return node.move_to_recognition(0.0, confirm_motion)
+        elif command == "22":
+            return node.align_mobile(confirm_motion, aruco=True, simultaneous=True)
         elif command == "0":
             return node.clear_scene()
 
@@ -2950,7 +3011,7 @@ def main():
     try:
         while rclpy.ok():
             print("输入 1 头部 0.785 rad、腰部和升降归零后识别，2 规划抱箱，3 添加桌板，4 规划抱箱（高位松爪），5 头部 0.785 rad、腰部归零、升降至 0.15 m 后识别，6 固定初值抱箱（低位松爪），7 底盘相对移动，8 AprilTag 对齐底盘，9 ArUco 对齐底盘，10/11 固定初值向前搬箱（起始高度 0.983/0.688 m），12 添加双层侧板，13 添加单层侧板，14 固定初值抱箱（高位松爪），15/16、17/18、19/20 当前双臂初值向前搬箱（起始高度 0.983/0.688 m，高度参数依次为 "
-                  f"{FORWARD_HEIGHT_M:.3f}、{FORWARD_HEIGHT_OVERRIDES_M['17']:.3f}、{FORWARD_HEIGHT_OVERRIDES_M['19']:.3f} m），21 腰部和升降归零，0 清除，q 退出。支持批量输入 1-4 或 8,5,3,1：", end="", flush=True)
+                  f"{FORWARD_HEIGHT_M:.3f}、{FORWARD_HEIGHT_OVERRIDES_M['17']:.3f}、{FORWARD_HEIGHT_OVERRIDES_M['19']:.3f} m），21 腰部和升降归零，22 ArUco 底盘同步对齐，0 清除，q 退出。支持批量输入 1-4 或 8,5,3,1：", end="", flush=True)
             command = read_command()
             if command == "q":
                 break
