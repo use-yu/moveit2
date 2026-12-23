@@ -34,8 +34,28 @@ class MenuBatchTests(unittest.TestCase):
         self.assertEqual(self.run_menu("15-20", node), ["forward_box"] * 6)
         self.assertEqual([c.args[0] for c in node.forward_box.call_args_list], ["15", "16", "17", "18", "19", "20"])
 
+    def test_torso_reset_only(self):
+        node = Mock()
+        node.move_to_recognition.side_effect = b.BoxNode.move_to_recognition.__get__(node)
+        start = {"body_joint1": .08, "body_joint2": .2}
+        target = {"body_joint1": 0., "body_joint2": 0.}
+        node.read_joints.side_effect = [start, target, target]
+        self.run_menu("21,21", node)
+        node.plan_joint_motion.assert_called_once_with(start, target, "body", b.TORSO_JOINTS)
+        node.validate_path.assert_called_once()
+        node.execute_trajectory.assert_called_once()
+        node.head_publisher.publish.assert_not_called()
+        node.add_box.assert_not_called()
+        node.detect_box_poses.assert_not_called()
+
+    def test_torso_failure_stops_batch(self):
+        node = Mock()
+        node.move_to_recognition.return_value = False
+        self.assertEqual(self.run_menu("21,20", node), ["move_to_recognition"])
+        self.assertEqual(b.parse_menu_commands("20-21"), ["20", "21"])
+
     def test_invalid_batch_runs_nothing(self):
-        self.assertEqual(self.run_menu("1,21\n3,4-2\n8,,1\n0,q", Mock()), [])
+        self.assertEqual(self.run_menu("1,22\n3,4-2\n8,,1\n0,q", Mock()), [])
 
     def test_failure_cancels_only_current_batch(self):
         node = Mock()

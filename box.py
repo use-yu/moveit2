@@ -2,13 +2,13 @@
 """根据标签定位箱体，发布抓取 TF，并通过 MoveIt 规划和执行双臂抱箱动作。
 
 桌子：
-3,5,6,1,14,15,16,1
+3,5,6,1,14,15,21,16,1
 
 绿色：
-3,5,6,1,14,17,18,1
+3,5,6,1,14,17,21,18,1
 
 桌子：
-3,1,6,1,14,19,20,1
+3,1,6,1,14,19,21,20,1
 
 启动前先运行 MoveIt，并在当前终端加载 ROS 2 和工作空间环境：
   source /opt/ros/humble/setup.bash
@@ -23,6 +23,7 @@
   python3 box.py --sim --interactive
 
 菜单：1 头部 0.785 rad、腰部和升降归零后识别，5 头部 0.785 rad、腰部归零、升降到 0.15 m 后识别。
+21 仅腰部和升降归零，不调整头部，不识别箱体。
 2 规划并执行抱箱，3 添加桌板，4 按高位松爪高度规划并执行抱箱，0 清除障碍物，q 退出。
 6、14 用固定 IK 初值抱箱，分别低位、高位松爪。2、4、6、14 放箱后双臂张开即结束，不移动底盘或返程。
 7 单次底盘相对移动，输入方向和正数（平移默认米，可写 cm，旋转用度），回车直接发送。
@@ -1189,7 +1190,7 @@ class BoxNode(Node):
 
     def move_to_recognition(self, lift_m, confirm):
         target = {"body_joint1": lift_m, "body_joint2": 0.0}
-        label = f"移动到识别位（腰部 0°，升降 {lift_m:g} m）"
+        label = "腰部和升降归零" if lift_m == 0 else f"移动到识别位（腰部 0°，升降 {lift_m:g} m）"
         log = self.get_logger()
 
         def arrived(state):
@@ -1211,7 +1212,7 @@ class BoxNode(Node):
                 return True
         trajectory = self.plan_joint_motion(current, target, "body", TORSO_JOINTS)
         if trajectory is None or not self.validate_path(trajectory, current):
-            log.error("识别位运动规划或碰撞检查失败，停止识别")
+            log.error(f"{label}规划或碰撞检查失败，停止执行")
             return False
         if not self.execution_client.wait_for_server(timeout_sec=TIMEOUT_SEC):
             log.error("execute_trajectory 动作服务不可用")
@@ -1220,7 +1221,7 @@ class BoxNode(Node):
             return False
         measured = self.read_joints()
         if measured is None or not arrived(measured):
-            log.error("升降或腰部未到达识别位，停止识别")
+            log.error("升降或腰部未到达目标位置，停止执行")
             return False
         return True
 
@@ -2857,9 +2858,9 @@ def parse_menu_commands(line):
     line = line.strip().replace("，", ",").removesuffix(",")
     result = []
     for part in line.split(","):
-        match = re.fullmatch(r"(20|1[0-9]|[0-9])(?:\s*-\s*(20|1[0-9]|[0-9]))?", part.strip())
+        match = re.fullmatch(r"(2[01]|1[0-9]|[0-9])(?:\s*-\s*(2[01]|1[0-9]|[0-9]))?", part.strip())
         if not match:
-            raise ValueError("请输入 0 到 20 的菜单编号，例如 1-4 或 8,5,3,1")
+            raise ValueError("请输入 0 到 21 的菜单编号，例如 1-4 或 8,5,3,1")
         first = int(match[1])
         last = int(match[2]) if match[2] else first
         if last < first:
@@ -2938,6 +2939,8 @@ def main():
             return node.add_forward_panels(PANEL_COMMANDS[command])
         elif command == "14":
             return node.pick_box(confirm_motion, release_z_m=HIGH_RELEASE_Z_M, fixed_seed=True)
+        elif command == "21":
+            return node.move_to_recognition(0.0, confirm_motion)
         elif command == "0":
             return node.clear_scene()
 
@@ -2947,7 +2950,7 @@ def main():
     try:
         while rclpy.ok():
             print("输入 1 头部 0.785 rad、腰部和升降归零后识别，2 规划抱箱，3 添加桌板，4 规划抱箱（高位松爪），5 头部 0.785 rad、腰部归零、升降至 0.15 m 后识别，6 固定初值抱箱（低位松爪），7 底盘相对移动，8 AprilTag 对齐底盘，9 ArUco 对齐底盘，10/11 固定初值向前搬箱（起始高度 0.983/0.688 m），12 添加双层侧板，13 添加单层侧板，14 固定初值抱箱（高位松爪），15/16、17/18、19/20 当前双臂初值向前搬箱（起始高度 0.983/0.688 m，高度参数依次为 "
-                  f"{FORWARD_HEIGHT_M:.3f}、{FORWARD_HEIGHT_OVERRIDES_M['17']:.3f}、{FORWARD_HEIGHT_OVERRIDES_M['19']:.3f} m），0 清除，q 退出。支持批量输入 1-4 或 8,5,3,1：", end="", flush=True)
+                  f"{FORWARD_HEIGHT_M:.3f}、{FORWARD_HEIGHT_OVERRIDES_M['17']:.3f}、{FORWARD_HEIGHT_OVERRIDES_M['19']:.3f} m），21 腰部和升降归零，0 清除，q 退出。支持批量输入 1-4 或 8,5,3,1：", end="", flush=True)
             command = read_command()
             if command == "q":
                 break
