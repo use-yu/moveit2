@@ -31,11 +31,11 @@ class MenuBatchTests(unittest.TestCase):
 
     def test_current_arm_menu(self):
         node = Mock()
-        self.assertEqual(self.run_menu("15-16", node), ["forward_box", "forward_box"])
-        self.assertEqual([c.args[0] for c in node.forward_box.call_args_list], ["15", "16"])
+        self.assertEqual(self.run_menu("15-20", node), ["forward_box"] * 6)
+        self.assertEqual([c.args[0] for c in node.forward_box.call_args_list], ["15", "16", "17", "18", "19", "20"])
 
     def test_invalid_batch_runs_nothing(self):
-        self.assertEqual(self.run_menu("1,17\n3,4-2\n8,,1\n0,q", Mock()), [])
+        self.assertEqual(self.run_menu("1,21\n3,4-2\n8,,1\n0,q", Mock()), [])
 
     def test_failure_cancels_only_current_batch(self):
         node = Mock()
@@ -202,10 +202,15 @@ class ForwardBoxTests(unittest.TestCase):
             node.return_box.assert_not_called()
 
     def test_current_arm_seed_and_matching_preset(self):
-        for command, preset in (("15", "10"), ("16", "11")):
+        for command, preset, height in (
+            ("17", "10", .719), ("18", "11", .719),
+            ("19", "10", .599), ("20", "11", .599),
+            ("15", "10", .747), ("16", "11", .747),
+        ):
             with self.subTest(command=command):
                 ready, moves = b.forward_box_targets(command)
-                self.assertEqual((ready, moves), b.forward_box_targets(preset))
+                with patch.object(b, "FORWARD_HEIGHT_M", height):
+                    self.assertEqual((ready, moves), b.forward_box_targets(preset))
                 node = Mock()
                 current = {name: (i + 1) * .03 for i, name in enumerate(b.SHARED_PATH_JOINTS)}
                 node.fixed_pregrasp_candidates.side_effect = b.BoxNode.fixed_pregrasp_candidates.__get__(node)

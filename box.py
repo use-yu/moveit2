@@ -4,6 +4,12 @@
 桌子：
 3,5,6,1,14,15,16,1
 
+绿色：
+3,5,6,1,14,17,18,1
+
+桌子：
+3,1,6,1,14,19,20,1
+
 启动前先运行 MoveIt，并在当前终端加载 ROS 2 和工作空间环境：
   source /opt/ros/humble/setup.bash
   source /home/ws_moveit/install/setup.bash
@@ -23,7 +29,7 @@
 8 以 AprilTag 的 -Y 轴对齐，9 以 /aruco_poses 中 22、23 号 ArUco 的 -X 轴对齐。
 两者均先旋转再横移、前后移动。9 始终订阅实际话题，--sim 也会发布速度。
 10、11 按基坐标系固定点向前搬箱，起始高度分别为 0.983 m 和 0.688 m，无需视觉识别。
-15、16 分别沿用 10、11 的动作，以当前双臂关节角作为预备位逆解初值。
+15/16、17/18、19/20 分别沿用 10、11 的动作，以当前双臂关节角作为预备位逆解初值。
 12、13 只添加输入 10、11 对应的双层、单层侧板。切换时替换原侧板，输入 0 清除所有障碍物。
 --interactive 会在识别位运动、抱箱、底盘移动和返程动作前等待回车确认。
 
@@ -261,9 +267,16 @@ HIGH_RELEASE_Z_M = 1.033  # 输入 4、14 高位松爪高度（m）
 POST_RELEASE_LOWER_M = 0.050  # 松爪后双臂再下降 5 cm
 SPREAD_M = 0.08
 
-# 所有向前搬箱指令共用此参数，调整后两种模式的抬升终点和放箱高度同步增减。
-FORWARD_HEIGHT_M = 0.747  # m
-CURRENT_ARM_PRESETS = {"15": "10", "16": "11"}  # 沿用对应动作，仅切换双臂 IK 初值
+FORWARD_HEIGHT_M = 0.747  # 输入 10/11、15/16 的高度参数（m）
+CURRENT_ARM_PRESETS = {  # 当前双臂初值，沿用对应的起始位和侧板
+    "15": "10", "16": "11",
+    "17": "10", "18": "11",
+    "19": "10", "20": "11",
+}
+FORWARD_HEIGHT_OVERRIDES_M = {
+    "17": 0.719, "18": 0.719,
+    "19": 0.599, "20": 0.599,
+}
 FORWARD_Z_PRESETS = {  # 起始 Z、参数为 0.747 m 时的抬升终点 Z（m）
     "10": (0.983, 1.105),
     "11": (0.688, 1.398),
@@ -446,7 +459,8 @@ def point_time_ns(point):
 def forward_box_targets(command):
     """返回预备位和各段绝对 TCP 目标，重规划时仍以基坐标系固定点为准。"""
     start_z, nominal_z = FORWARD_Z_PRESETS[CURRENT_ARM_PRESETS.get(command, command)]
-    release_z = nominal_z + (FORWARD_HEIGHT_M - 0.747)
+    height = FORWARD_HEIGHT_OVERRIDES_M.get(command, FORWARD_HEIGHT_M)
+    release_z = nominal_z + (height - 0.747)
     prelift_z = start_z + FORWARD_PRELIFT_M
     if not isfinite(release_z):
         raise ValueError(f"输入 {command} 的动态高度无效")
@@ -2847,9 +2861,9 @@ def parse_menu_commands(line):
     line = line.strip().replace("，", ",").removesuffix(",")
     result = []
     for part in line.split(","):
-        match = re.fullmatch(r"(1[0-6]|[0-9])(?:\s*-\s*(1[0-6]|[0-9]))?", part.strip())
+        match = re.fullmatch(r"(20|1[0-9]|[0-9])(?:\s*-\s*(20|1[0-9]|[0-9]))?", part.strip())
         if not match:
-            raise ValueError("请输入 0 到 16 的菜单编号，例如 1-4 或 8,5,3,1")
+            raise ValueError("请输入 0 到 20 的菜单编号，例如 1-4 或 8,5,3,1")
         first = int(match[1])
         last = int(match[2]) if match[2] else first
         if last < first:
@@ -2936,7 +2950,8 @@ def main():
     confirm_motion = confirm if options.interactive else None
     try:
         while rclpy.ok():
-            print("输入 1 头部 0.785 rad、腰部和升降归零后识别，2 规划抱箱，3 添加桌板，4 规划抱箱（高位松爪），5 头部 0.785 rad、腰部归零、升降至 0.15 m 后识别，6 固定初值抱箱（低位松爪），7 底盘相对移动，8 AprilTag 对齐底盘，9 ArUco 对齐底盘，10/11 固定初值向前搬箱（起始高度 0.983/0.688 m），12 添加双层侧板，13 添加单层侧板，14 固定初值抱箱（高位松爪），15/16 当前双臂初值向前搬箱（起始高度 0.983/0.688 m），0 清除，q 退出。支持批量输入 1-4 或 8,5,3,1：", end="", flush=True)
+            print("输入 1 头部 0.785 rad、腰部和升降归零后识别，2 规划抱箱，3 添加桌板，4 规划抱箱（高位松爪），5 头部 0.785 rad、腰部归零、升降至 0.15 m 后识别，6 固定初值抱箱（低位松爪），7 底盘相对移动，8 AprilTag 对齐底盘，9 ArUco 对齐底盘，10/11 固定初值向前搬箱（起始高度 0.983/0.688 m），12 添加双层侧板，13 添加单层侧板，14 固定初值抱箱（高位松爪），15/16、17/18、19/20 当前双臂初值向前搬箱（起始高度 0.983/0.688 m，高度参数依次为 "
+                  f"{FORWARD_HEIGHT_M:.3f}、{FORWARD_HEIGHT_OVERRIDES_M['17']:.3f}、{FORWARD_HEIGHT_OVERRIDES_M['19']:.3f} m），0 清除，q 退出。支持批量输入 1-4 或 8,5,3,1：", end="", flush=True)
             command = read_command()
             if command == "q":
                 break
