@@ -184,7 +184,7 @@ LEVEL_ROTATION = Rotation.from_matrix([[0, 0, 1], [0, -1, 0], [1, 0, 0]])
 
 # --sim：固定视觉结果，标签在 camera_color_optical_frame 下的原始位姿。
 SIM_MARKER_ID = 1
-SIM_MARKER_XYZ_M = (0.06834, 0.030735, 0.7)
+SIM_MARKER_XYZ_M = (0.06834, 0.030735, 0.72)
 SIM_MARKER_ROTVEC_RAD = (0.656389, 0.670438, -1.472261)
 
 # 规划组、抱箱 TCP、目标抓取坐标系、预抓取偏移方向。
@@ -226,7 +226,7 @@ PLAN_FRAME = "r_base_link"
 PLANNER_ID = "RRTConnect"
 PLAN_TIME_SEC = 10.0
 #ik
-IK_TIMEOUT_SEC = 0.05  # 所有 /compute_ik 请求的单次逆解超时（秒）
+IK_TIMEOUT_SEC = 0.005  # 所有 /compute_ik 请求的单次逆解超时（秒）
 FIXED_PICK_IK_ROUNDS = 10  # 输入 6、14 每轮依次尝试纯双臂和左臂主导
 SVC_COMPUTE_IK = "compute_ik"
 SVC_CARTESIAN_PATH = "compute_cartesian_path"
