@@ -205,6 +205,7 @@ bool KDLKinematicsPlugin::initialize(const rclcpp::Node::SharedPtr& node, const 
 
   // Get Solver Parameters
   lookupParam(node_, "max_solver_iterations", max_solver_iterations_, 500);
+  lookupParam(node_, "enable_random_perturbation", enable_random_perturbation_, true);
   lookupParam(node_, "epsilon", epsilon_, 1e-5);
   lookupParam(node_, "orientation_vs_position", orientation_vs_position_weight_, 1.0);
 
@@ -384,6 +385,10 @@ bool KDLKinematicsPlugin::searchPositionIK(const geometry_msgs::msg::Pose& ik_po
                                   << ik_pose.orientation.x << " " << ik_pose.orientation.y << " "
                                   << ik_pose.orientation.z << " " << ik_pose.orientation.w);
 
+  // A single attempt may fail before a validity callback supplies a more specific error.
+  if (!enable_random_perturbation_)
+    error_code.val = error_code.NO_IK_SOLUTION;
+
   unsigned int attempt = 0;
   do
   {
@@ -420,7 +425,10 @@ bool KDLKinematicsPlugin::searchPositionIK(const geometry_msgs::msg::Pose& ik_po
                                                   << "s and " << attempt << " attempts");
       return true;
     }
-  } while (!timedOut(start_time, timeout));
+  } while (enable_random_perturbation_ && !timedOut(start_time, timeout));
+
+  if (!enable_random_perturbation_)
+    return false;
 
   RCLCPP_DEBUG_STREAM(LOGGER, "IK timed out after " << (steady_clock_.now() - start_time).seconds() << " > " << timeout
                                                     << "s and " << attempt << " attempts");
@@ -488,7 +496,7 @@ int KDLKinematicsPlugin::CartToJnt(KDL::ChainIkSolverVelMimicSVD& ik_solver, con
                  delta_q_norm);
     if (delta_q_norm < epsilon_)  // stuck in singularity
     {
-      if (step_size < epsilon_)  // cannot reach target
+      if (!enable_random_perturbation_ || step_size < epsilon_)
         break;
       // wiggle joints
       last_delta_twist_norm = DBL_MAX;

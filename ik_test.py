@@ -11,8 +11,10 @@ SEED_JOINTS 是 IK 迭代初始值，顺序等于脚本输出的 active_joints�
 
 from __future__ import annotations
 
+import argparse
 import math
 import subprocess
+import time
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from pathlib import Path
@@ -27,9 +29,6 @@ from scipy.spatial.transform import Rotation
 # =============================================================================
 URDF_XACRO = Path(__file__).parent / "moveit_resources/g01_description/urdf/G01-URDF888.urdf"
 
-# 基坐标系和末端坐标系 link 名。右臂可改成 BASE_LINK="r_base_link", EE_LINK="r_tool"。
-BASE_LINK = "base_sj"
-EE_LINK = "r_tool"
 
 # 目标末端位姿，表达在 BASE_LINK 坐标系下，单位：m / rad。
 # 右臂放
@@ -88,26 +87,29 @@ EE_LINK = "r_tool"
 
 #左臂交换
 # 交换右
-TARGET_XYZ = [0.887450935, 0.029714402, 1.159201119]
-TARGET_RPY = [0.0, 0.0, -120]
-SEED_JOINTS = [-23, 87.0, 35.0, 60.0, -53.0, 2.0]
+# TARGET_XYZ = [0.887450935, 0.029714402, 1.159201119]
+# TARGET_RPY = [0.0, 0.0, -120]
+# SEED_JOINTS = [-23, 87.0, 35.0, 60.0, -53.0, 2.0]
 #交换左
 # TARGET_XYZ = [0.887450935, 0.029714402, 1.294792211]
 # TARGET_RPY = [180, 0, 90]
 # SEED_JOINTS = [108.0, 88.0, 48.0, 42.0, -43.0, 0.0]
 
-# BASE_LINK="base_sj" 到手臂末端的链会经过升降和腰部关节，二者都固定为 0。
+# 基坐标系和末端坐标系 link 名。右臂可改成 BASE_LINK="r_base_link", EE_LINK="r_tool"。
+BASE_LINK = "moveit_base_link"
+EE_LINK = "l_box"
+TARGET_XYZ = [0.276, 0.346, 0.688]
+TARGET_RPY = [-112.843, -90.000, -67.157]
+SEED_JOINTS = [0, 10, 89, -48, -50, -79, -12, -138]
+
+# moveit_base_link 下求解 8 轴，初值顺序为升降（米）、腰部、手臂 6 轴。
+# 其他基座下只求解手臂 6 轴，链上存在的升降和腰部关节使用以下固定值。
 LIFT_JOINT = "body_joint1"
 LIFT_POSITION = 0.0  # m
 WAIST_JOINT = "body_joint2"
 WAIST_ANGLE = 30.0
 WAIST_ANGLE_DEG = True
 
-# IK 迭代初始关节角。升降和腰部已固定，这里只填右臂 6 个关节。
-# 当前顺序: r_arm_joint1, r_arm_joint2, ..., r_arm_joint6。
-# SEED_JOINTS = [-108.0, -88.0, -48.0, -42.0, 43.0, 0.0]
-#l
-# SEED_JOINTS = [23, -87.0, -35.0, -60.0, 53.0, -2.0]
 
 # 如果 TARGET_RPY / SEED_JOINTS 里写的是角度，把对应开关改成 True。
 TARGET_RPY_DEG = True
@@ -224,8 +226,17 @@ def parse_urdf_joints(urdf_text: str) -> dict[str, Joint]:
         xyz = parse_vec(origin_elem.attrib.get("xyz") if origin_elem is not None else None, [0.0, 0.0, 0.0])
         rpy = parse_vec(origin_elem.attrib.get("rpy") if origin_elem is not None else None, [0.0, 0.0, 0.0])
 
-        axis_elem = elem.find("axis")
-        axis = normalize(parse_vec(axis_elem.attrib.get("xyz") if axis_elem is not None else None, [1.0, 0.0, 0.0]))
+        # 固定关节只使用 origin；忽略 URDF 中可能为零的占位 axis。
+        axis = np.array([1.0, 0.0, 0.0])
+        if joint_type != "fixed":
+            axis_elem = elem.find("axis")
+            try:
+                axis = normalize(parse_vec(
+                    axis_elem.attrib.get("xyz") if axis_elem is not None else None,
+                    [1.0, 0.0, 0.0],
+                ))
+            except ValueError as exc:
+                raise ValueError(f"关节 {name!r} ({joint_type}) 的 axis 无效: {exc}") from exc
 
         lower = None
         upper = None
@@ -273,6 +284,9 @@ def is_active_joint(joint: Joint) -> bool:
 
 
 def configured_fixed_joint_values(chain: Sequence[Joint]) -> dict[str, float]:
+    if BASE_LINK == "moveit_base_link":
+        return {}
+
     values = {}
     for joint in chain:
         if joint.name == LIFT_JOINT:
@@ -428,6 +442,13 @@ def full_solution_from_chain(
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser(description="按相同目标位姿和初值重复求解 IK")
+    parser.add_argument("--nums", nargs="?", type=int, const=100, default=1,
+                        help="求解次数，单独使用 --nums 时求解 100 次，省略时求解 1 次")
+    args = parser.parse_args()
+    if args.nums < 1:
+        parser.error("--nums 必须为正整数")
+
     target_rpy = np.array(TARGET_RPY, dtype=float)
     if TARGET_RPY_DEG:
         target_rpy = np.deg2rad(target_rpy)
@@ -443,42 +464,16 @@ def main() -> int:
         raise RuntimeError(f"{BASE_LINK!r} -> {EE_LINK!r} 链上没有可动关节")
 
     seed = seed_vector(active_joints)
-    ok, q, iters, pos_err, ori_err = solve_ik(
-        chain, active_joints, TARGET_XYZ, target_rpy, seed, fixed_values
-    )
-    fk, _ = forward_kinematics(chain, active_joints, q, fixed_values)
-    fk_rpy = rpy_from_matrix(fk[:3, :3])
-    active_names = [joint.name for joint in active_joints]
-    fixed_names = list(fixed_values.keys())
-    fixed_q = list(fixed_values.values())
-    full_names, full_q = full_solution_from_chain(chain, active_joints, q, fixed_values)
-
-    print(f"success: {ok}")
-    print(f"iterations: {iters}")
-    # print(f"base_link: {BASE_LINK}")
-    # print(f"ee_link: {EE_LINK}")
-    # print("chain_joints:", " -> ".join(joint.name for joint in chain))
-    print("active_joints:", ", ".join(active_names))
-    # print("target_xyz:", " ".join(f"{v:.9f}" for v in TARGET_XYZ))
-    # print("target_rpy_rad:", " ".join(f"{v:.9f}" for v in target_rpy))
-    # print("seed_rad:", format_named_values(active_names, seed))
-    # if fixed_names:
-    #     print("fixed_joints_rad:", format_named_values(fixed_names, fixed_q))
-    #     print("fixed_joints_deg:", format_named_values(fixed_names, fixed_q, degrees=True))
-    print(",".join(f"{value:.9f}" for value in q))
-    print("solution_deg:", format_named_values(active_names, q, degrees=True))
-    # print("full_solution_rad:", format_named_values(full_names, full_q))
-    # print("full_solution_deg:", format_named_values(full_names, full_q, degrees=True))
-    # print(
-    #     "fk_ee_xyz:",
-    #     f"{fk[0, 3]:.9f}",
-    #     f"{fk[1, 3]:.9f}",
-    #     f"{fk[2, 3]:.9f}",
-    # )
-    # print("fk_ee_rpy_rad:", " ".join(f"{v:.9f}" for v in fk_rpy))
-    print(f"position_error_m: {pos_err:.9g}")
-    print(f"orientation_error_rad: {ori_err:.9g}")
-    return 0 if ok else 2
+    all_ok = True
+    for _ in range(args.nums):
+        start = time.perf_counter()
+        ok, q, *_ = solve_ik(
+            chain, active_joints, TARGET_XYZ, target_rpy, seed, fixed_values
+        )
+        elapsed_ms = (time.perf_counter() - start) * 1000
+        print(f"success: {ok}", ",".join(f"{value:.9f}" for value in q), f"time: {elapsed_ms:.3f} ms")
+        all_ok = all_ok and ok
+    return 0 if all_ok else 2
 
 
 if __name__ == "__main__":

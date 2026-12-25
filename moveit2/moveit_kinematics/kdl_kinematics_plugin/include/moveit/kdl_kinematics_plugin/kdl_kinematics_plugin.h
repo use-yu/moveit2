@@ -175,6 +175,7 @@ private:
   Eigen::VectorXd joint_min_, joint_max_;  ///< joint limits
 
   int max_solver_iterations_;
+  bool enable_random_perturbation_{ true };  ///< Allow both joint perturbations and random restarts.
   double epsilon_;
   /** weight of orientation error vs position error
    *
