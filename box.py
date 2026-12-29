@@ -29,7 +29,9 @@
 菜单：1 头部 0.785 rad、腰部和升降归零后识别，5 头部 0.785 rad、腰部归零、升降到 0.15 m 后识别。
 21 仅腰部和升降归零，不调整头部，不识别箱体。
 2 规划并执行抱箱，3 添加 76 cm 桌板，26 添加 72 cm 桌板，27 添加 60 cm 桌板，4 按高位松爪高度规划并执行抱箱，0 清除障碍物，q 退出。
-6、14 用固定 IK 初值抱箱，分别低位、高位松爪。2、4、6、14 放箱后双臂张开即结束，不移动底盘或返程。
+28 模型抱箱（低位松爪）。先输入 1 或 5 识别，模型按箱中心 XYZ 分类，固定初值去噪 20 步生成一组预备位初值。
+按六位编码逐段规划（0 纯双臂，1 躯干联动），失败即停。
+6、14 用固定 IK 初值抱箱，分别低位、高位松爪。2、4、6、14、28 放箱后双臂张开即结束，不移动底盘或返程。
 7 单次底盘相对移动，输入方向和正数（平移默认米，可写 cm，旋转用度），回车直接发送。
 8、9 先确认头部到达 0.285 rad，再读取标签。8 以 AprilTag 的 -Y 轴对齐，9 以 /aruco_poses 中 22、23 号 ArUco 的 -X 轴对齐。
 两者均在旋转、横移、前后移动前分别识别同一标签，按最新基坐标计算本段动作。9 始终订阅实际话题，--sim 也会发布速度。
@@ -70,6 +72,7 @@ import argparse
 import bisect
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
+from functools import lru_cache
 import json
 import math
 from math import ceil, isfinite
@@ -102,6 +105,7 @@ from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
 from rclpy.utilities import remove_ros_args
+from scipy.special import expit
 from scipy.interpolate import CubicHermiteSpline, PchipInterpolator
 from scipy.spatial.transform import Rotation
 from sensor_msgs.msg import JointState
@@ -177,14 +181,14 @@ GRASP_OFFSETS = {
     for frame, distances in GRASP_FROM_POS_M.items()
 }
 
-# 输入 2、4、6、14 后退终点：两 TCP 中点位于基坐标系 (RETREAT_X_M, 0, 较低的抬升后高度)。
+# 输入 2、4、6、14、28 后退终点：两 TCP 中点位于基坐标系 (RETREAT_X_M, 0, 较低的抬升后高度)。
 RETREAT_X_M = 0.276
 # 各列分别是 TCP 的 +X、+Y、+Z 在 moveit_base_link 下的方向。
 LEVEL_ROTATION = Rotation.from_matrix([[0, 0, 1], [0, -1, 0], [1, 0, 0]])
 
 # --sim：固定视觉结果，标签在 camera_color_optical_frame 下的原始位姿。
 SIM_MARKER_ID = 1
-SIM_MARKER_XYZ_M = (0.06834, 0.030735, 0.72)
+SIM_MARKER_XYZ_M = (0.06834, 0.00735, 0.75)
 SIM_MARKER_ROTVEC_RAD = (0.656389, 0.670438, -1.472261)
 
 # 规划组、抱箱 TCP、目标抓取坐标系、预抓取偏移方向。
@@ -289,7 +293,7 @@ ALIGN_STEER_SPEED = 0.001   # 每段运动前发送一次转轮预指令（平�
 ALIGN_STEER_WAIT_SEC = 2.5  # 预指令发出后等待车轮转向的时间（s）
 
 # 较低 TCP 的松爪目标高度，松爪后的动作固定。
-RELEASE_Z_M = 0.738       # 输入 2、6 低位松爪高度（m）
+RELEASE_Z_M = 0.738       # 输入 2、6、28 低位松爪高度（m）
 HIGH_RELEASE_Z_M = 1.033  # 输入 4、14 高位松爪高度（m）
 POST_RELEASE_LOWER_M = 0.050  # 松爪后双臂再下降 5 cm
 SPREAD_M = 0.08
@@ -328,9 +332,58 @@ FOLLOWER_JOINT_STEP_RAD = 0.12
 CONTROLLER_PERIOD_SEC = 0.01
 JOINT_LIMITS_FILE = Path(__file__).resolve().parent / "g01_moveit_config/config/joint_limits.yaml"
 SHARED_PATH_JOINTS = TORSO_JOINTS + ARM_JOINTS
+MODEL_DIR = Path(__file__).resolve().parent / "arm_dataset/runs/xyz_joint_gru/checkpoints"
 TIMEOUT_SEC = 3.0
 GREEN = "\033[32m"
 RESET = "\033[0m"
+
+
+@lru_cache(maxsize=1)
+def load_pick_model():
+    """仅菜单 28 首次使用时加载，其他菜单无需安装 ONNX Runtime。"""
+    import onnxruntime as ort
+
+    meta = json.loads((MODEL_DIR / "normalization.json").read_text(encoding="utf-8"))
+    if (meta["frame"] != SCENE_FRAME or meta["units"] != "m,rad"
+            or tuple(meta["joints"]) != SHARED_PATH_JOINTS):
+        raise ValueError("模型坐标系、单位或关节顺序不匹配")
+    options = ort.SessionOptions()
+    options.intra_op_num_threads = 1
+    nets = [ort.InferenceSession(str(MODEL_DIR / name), options, providers=["CPUExecutionProvider"])
+            for name in ("classifier.onnx", "diffusion.onnx", "waist_gru.onnx")]
+    if any(net.get_modelmeta().custom_metadata_map.get("run_id") != meta["run_id"] for net in nets):
+        raise ValueError("模型与归一化参数的训练批次不一致")
+    return meta, *nets
+
+
+def predict_pick(pose):
+    """箱中心 → 分类 → 固定起点 DDIM → 一组 14 轴 IK 初值和概率最高的六位编码。"""
+    meta, classifier, diffusion, waist = load_pick_model()
+    xyz = position_xyz(pose)
+    if not np.isfinite(xyz).all() or box_min_x(pose) < max(BOX_MIN_X_LIMIT_M, meta["min_x"]):
+        raise ValueError("箱体坐标无效或最小 X 超限")
+    x = ((xyz - meta["mean"]) / meta["std"]).astype(np.float32)[None]
+    prob = expit(classifier.run(["logits"], {"xyz": x})[0]).item()
+    if not isfinite(prob) or prob < meta["threshold"]:
+        raise ValueError(f"分类未通过，成功概率 {prob:.3f}")
+
+    # 升降 0 m、腰部 0 rad，双臂沿用菜单 6 的固定角度（已转弧度）。
+    lo, hi = np.asarray(meta["bounds"]).T
+    initial = np.array([0., 0., *(FIXED_ARM_SEED[k] for k in ARM_JOINTS)])
+    q = (2 * (initial - lo) / (hi - lo) - 1).astype(np.float32)[None]
+    t = np.linspace(0, 1, 1001)
+    alpha = np.cos((t + 0.008) / 1.008 * np.pi / 2) ** 2
+    alpha = np.maximum(alpha / alpha[0], 1e-6).astype(np.float32)
+    for step in range(1000, 0, -50):
+        a, prev = alpha[step], alpha[step - 50]
+        noise = diffusion.run(["noise"], {"noisy": q, "xyz": x, "t": np.array([step], np.int64)})[0]
+        clean = np.clip((q - np.sqrt(1 - a) * noise) / np.sqrt(a), -1, 1)
+        q = np.sqrt(prev) * clean + np.sqrt(1 - prev) * noise
+    joints = lo + (q[0].astype(float) + 1) * 0.5 * (hi - lo)
+    probs = waist.run(["code_probs"], {"xyz_q": np.concatenate((x, q), axis=1)})[0]
+    if probs.shape != (1, 64) or not np.isfinite(probs).all() or not np.isfinite(joints).all():
+        raise ValueError("模型输出无效")
+    return dict(zip(SHARED_PATH_JOINTS, joints.tolist(), strict=True)), f"{np.argmax(probs):06b}"
 
 
 def box_transform_in_tag(marker_id):
@@ -1102,6 +1155,8 @@ def manual_move_state(raw):
 
 
 class BoxNode(Node):
+    use_model = False
+
     def __init__(self, sim=False):
         super().__init__("aruco_box_obstacle")
         self.sim = sim
@@ -1402,7 +1457,7 @@ class BoxNode(Node):
         self.grasp_boxes = grasp_boxes
         self.frame_poses = frames
         self.pick_moves = {}
-        for commands, z in (("2、6", RELEASE_Z_M), ("4、14", HIGH_RELEASE_Z_M)):
+        for commands, z in (("2、6、28", RELEASE_Z_M), ("4、14", HIGH_RELEASE_Z_M)):
             moves = pick_transfer_moves(prelift_z, z)
             self.pick_moves[z] = moves
             self.get_logger().info(f"识别后确定输入 {commands} 的动作，预抬后较低 TCP Z={prelift_z:.4f} m，"
@@ -1673,7 +1728,7 @@ class BoxNode(Node):
         plan.planner_id = PLANNER_ID
         plan.start_state = robot_state(current)
         plan.goal_constraints = [make_joint_constraints(group, {name: target[name] for name in names})]
-        plan.num_planning_attempts = 50
+        plan.num_planning_attempts = 1 if self.use_model else 50
         plan.allowed_planning_time = PLAN_TIME_SEC
         plan.max_velocity_scaling_factor = ARM_SPEED_SCALE
         plan.max_acceleration_scaling_factor = ARM_SPEED_SCALE
@@ -1970,13 +2025,13 @@ class BoxNode(Node):
 
     def cartesian_candidates(self, start, starts, targets, synchronized=False, cache=None,
                              *, speed_scale=ARM_SPEED_SCALE):
-        path = self.plan_cartesian(start, targets, cache, speed_scale=speed_scale)
-        if path is not None and self.validate_path(path, start, (starts, targets), synchronized):
-            yield path
-        # 躯干联动只由左臂主导，右臂跟随。
-        path = self.plan_shared_body_line(start, starts, targets, *ARMS, speed_scale=speed_scale)
-        if path is not None and self.validate_path(path, start, (starts, targets), synchronized):
-            yield path
+        for use_body in (next(self.model_modes),) if self.use_model else (False, True):
+            if use_body:
+                path = self.plan_shared_body_line(start, starts, targets, *ARMS, speed_scale=speed_scale)
+            else:
+                path = self.plan_cartesian(start, targets, cache, speed_scale=speed_scale)
+            if path is not None and self.validate_path(path, start, (starts, targets), synchronized):
+                yield path
 
     def check_cartesian_pair(self, state, starts, targets, synchronized, endpoint):
         poses = self.forward_poses(state, [link for _, link, _, _ in ARMS])
@@ -2006,7 +2061,7 @@ class BoxNode(Node):
 
     def retreat_candidates(self, start, retreat):
         # 优先固定躯干，联动时由左臂主导。
-        for use_body in (False, True):
+        for use_body in (next(self.model_modes),) if self.use_model else (False, True):
             result = self.plan_rigid_retreat(start, retreat, ARMS, use_body)
             if result is None:
                 continue
@@ -2252,10 +2307,24 @@ class BoxNode(Node):
                 (0.0, side * PREGRASP_OUTSIDE_M, 0.0)))
             for _, _, frame, side in ARMS
         }
-        # 输入 2、4、6、14 仅在预备位的 MoveGroup 请求中加入输入 12 的双层侧板。
+        # 输入 2、4、6、14、28 仅在预备位的 MoveGroup 请求中加入输入 12 的双层侧板。
         pregrasp_obstacles = (*self.pick_obstacles, *forward_side_panels(PANEL_COMMANDS["12"]))
         cache = {}
-        for group, names, target, label in self.pregrasp_candidates(current, pregrasp):
+        if self.use_model:
+            try:
+                seed, code = predict_pick(self.box_collision.pose)
+            except Exception as exc:
+                log.error(f"抱箱模型推理失败，停止规划：{exc}")
+                return None
+            if len(code) != 1 + len(moves):
+                log.error("模型编码长度与接近及搬运段数不一致")
+                return None
+            log.info(f"模型预备位初值（m, rad）{np.round(list(seed.values()), 6).tolist()}，编码 {code}")
+            self.model_modes = iter(bit == "1" for bit in code)
+            candidates = self.fixed_pregrasp_candidates(current, pregrasp, seed, body_only=True)
+        else:
+            candidates = self.pregrasp_candidates(current, pregrasp)
+        for group, names, target, label in candidates:
             # 首次开始直线规划时按 ID 批量移除，后续候选和实际执行沿用该场景。
             if self.scene_boxes:
                 removals = [CollisionObject(id=key, operation=CollisionObject.REMOVE)
@@ -2266,6 +2335,9 @@ class BoxNode(Node):
             candidate = {**current, **target}
             lines = self.plan_box_lines(candidate, pregrasp, grasp, moves, cache)
             if lines is None:
+                if self.use_model:
+                    log.error(f"按模型编码 {code} 规划失败，停止抱箱")
+                    return None
                 log.info(f"[unload] {label}：至少一段双臂直线不可行，换下一构型")
                 continue
             log.info(f"[unload] {label}：左右直线和同步碰撞检查均通过，已缓存同步轨迹")
@@ -2279,6 +2351,9 @@ class BoxNode(Node):
             endpoint = trajectory_state(current, preparation, -1)
             endpoint_delta = max(abs(endpoint[name] - candidate[name]) for name in names)
             if endpoint_delta > 1e-4:
+                if self.use_model:
+                    log.error(f"OMPL 末点与 IK 目标偏差 {endpoint_delta:.6f}，停止抱箱")
+                    return None
                 log.info(f"[unload] {label}：OMPL 末点与 IK 目标最大偏差 "
                          f"{endpoint_delta:.6f}，按实际末点更新直线缓存")
                 lines = self.plan_box_lines(endpoint, pregrasp, grasp, moves, cache)
@@ -2291,7 +2366,8 @@ class BoxNode(Node):
                 ("移动到预备位", preparation, current, None),
                 *lines,
             ]
-        log.error("[unload] 左点1/右点2 的纯臂及 dual_arm_body 候选全部失败")
+        log.error("模型预备位规划失败" if self.use_model else
+                  "[unload] 左点1/右点2 的纯臂及 dual_arm_body 候选全部失败")
         return None
 
     def plan_box_lines(self, start, pregrasp, grasp, moves, cache):
@@ -2806,9 +2882,10 @@ class BoxNode(Node):
         log.info("向前搬箱完成，双臂已张开")
         return True
 
-    def pick_box(self, confirm=None, release_z_m=RELEASE_Z_M, *, fixed_seed=False, return_after=False):
-        # 输入 2、4、6、14 均只尝试纯双臂和左臂主导，与预备位 IK 初值选择无关。
+    def pick_box(self, confirm=None, release_z_m=RELEASE_Z_M, *, fixed_seed=False, return_after=False,
+                 use_model=False):
         self.fixed_seed = fixed_seed
+        self.use_model = use_model
         try:
             stages = self._pick_box(confirm, release_z_m)
             if stages is None or not return_after:
@@ -2819,6 +2896,8 @@ class BoxNode(Node):
                 self.return_box(stages, confirm)
         finally:
             self.fixed_seed = False
+            self.use_model = False
+            self.model_modes = None
 
     def _pick_box(self, confirm, release_z_m):
         if self.box_collision is None:
@@ -2988,9 +3067,9 @@ def parse_menu_commands(line):
     line = line.strip().replace("，", ",").removesuffix(",")
     result = []
     for part in line.split(","):
-        match = re.fullmatch(r"(2[0-7]|1[0-9]|[0-9])(?:\s*-\s*(2[0-7]|1[0-9]|[0-9]))?", part.strip())
+        match = re.fullmatch(r"(2[0-8]|1[0-9]|[0-9])(?:\s*-\s*(2[0-8]|1[0-9]|[0-9]))?", part.strip())
         if not match:
-            raise ValueError("请输入 0 到 27 的菜单编号，例如 1-4 或 8,5,3,1")
+            raise ValueError("请输入 0 到 28 的菜单编号，例如 1-4 或 8,5,3,1")
         first = int(match[1])
         last = int(match[2]) if match[2] else first
         if last < first:
@@ -3052,6 +3131,8 @@ def main():
             return node.pick_box(confirm_motion, release_z_m=HIGH_RELEASE_Z_M)
         elif command == "6":
             return node.pick_box(confirm_motion, fixed_seed=True)
+        elif command == "28":
+            return node.pick_box(confirm_motion, use_model=True)
         elif command == "7":
             print("前/后/左/右 + 距离（默认米），逆时针/顺时针 + 角度（度）。"
                   "例如 前 10cm、左 0.1、顺时针 90，回车发送，q 返回：", end="", flush=True)
@@ -3083,7 +3164,7 @@ def main():
     confirm_motion = confirm if options.interactive else None
     try:
         while rclpy.ok():
-            print("输入 1 头部 0.785 rad、腰部和升降归零后识别，2 规划抱箱，3 添加 76 cm 桌板，26 添加 72 cm 桌板，27 添加 60 cm 桌板，4 规划抱箱（高位松爪），5 头部 0.785 rad、腰部归零、升降至 0.15 m 后识别，6 固定初值抱箱（低位松爪），7 底盘相对移动，8 AprilTag 对齐底盘，9 ArUco 对齐底盘，10/11 固定初值向前搬箱（起始高度 0.983/0.688 m），12 添加双层侧板，13 添加单层侧板，14 固定初值抱箱（高位松爪），15/16、17/18、19/20 固定初值躯干联动向前搬箱（起始高度 0.983/0.688 m，高度参数依次为 "
+            print("输入 1 头部 0.785 rad、腰部和升降归零后识别，2 规划抱箱，3 添加 76 cm 桌板，26 添加 72 cm 桌板，27 添加 60 cm 桌板，4 规划抱箱（高位松爪），5 头部 0.785 rad、腰部归零、升降至 0.15 m 后识别，6 固定初值抱箱（低位松爪），28 模型抱箱（低位松爪，单次规划），7 底盘相对移动，8 AprilTag 对齐底盘，9 ArUco 对齐底盘，10/11 固定初值向前搬箱（起始高度 0.983/0.688 m），12 添加双层侧板，13 添加单层侧板，14 固定初值抱箱（高位松爪），15/16、17/18、19/20 固定初值躯干联动向前搬箱（起始高度 0.983/0.688 m，高度参数依次为 "
                   f"{FORWARD_HEIGHT_M:.3f}、{FORWARD_HEIGHT_OVERRIDES_M['17']:.3f}、{FORWARD_HEIGHT_OVERRIDES_M['19']:.3f} m），21 腰部和升降归零，22 ArUco 底盘同步对齐，"
                   "23/24/25 后退 35 cm 再旋转 +90°/-90°/+180°，25 转完后右移 60 cm，0 清除，q 退出。支持批量输入 1-4 或 8,5,3,1：", end="", flush=True)
             command = read_command()

@@ -76,8 +76,14 @@ class MenuBatchTests(unittest.TestCase):
             np.testing.assert_allclose(table.primitives[0].dimensions, [.70, 2., .07])
             np.testing.assert_allclose(b.position_xyz(table.pose), [.75, 0., top - .035])
 
+    def test_model_pick_menu(self):
+        node = Mock()
+        self.assertEqual(self.run_menu("26,28", node), ["add_table", "pick_box"])
+        node.add_table.assert_called_once_with(.72)
+        node.pick_box.assert_called_once_with(None, use_model=True)
+
     def test_invalid_batch_runs_nothing(self):
-        self.assertEqual(self.run_menu("1,28\n3,4-2\n8,,1\n0,q", Mock()), [])
+        self.assertEqual(self.run_menu("1,29\n3,4-2\n8,,1\n0,q", Mock()), [])
 
     def test_failure_cancels_only_current_batch(self):
         node = Mock()
@@ -1023,7 +1029,7 @@ class RetreatTimingTests(unittest.TestCase):
 
 class RetreatTests(unittest.TestCase):
     def setUp(self):
-        self.node = Mock()
+        self.node = Mock(use_model=False)
         self.node.scene_boxes = {}
         self.node.marker_transforms.side_effect = lambda *args: b.BoxNode.marker_transforms(self.node, *args)
         self.node.select_marker.side_effect = lambda i: b.BoxNode.select_marker(self.node, i)
@@ -1035,6 +1041,33 @@ class RetreatTests(unittest.TestCase):
         self.starts = {frame: b.shifted_pose(self.node.frame_poses[frame], [0, 0, b.LIFT_M])
                        for _, _, frame, _ in b.ARMS}
         self.path = b.RigidRetreat(self.starts)
+
+    def test_model_pick_no_fallback(self):
+        node = self.node
+        node.use_model = True
+        node.fixed_pregrasp_candidates.side_effect = b.BoxNode.fixed_pregrasp_candidates.__get__(node)
+        node._solve_ik.return_value = None
+        seed = dict.fromkeys(b.SHARED_PATH_JOINTS, 0.)
+        with patch.object(b, "predict_pick", return_value=(seed, "101000")) as predict:
+            self.assertIsNone(b.BoxNode.plan_box_pick(node, {}, node.pick_moves[b.RELEASE_Z_M]))
+        predict.assert_called_once_with(node.box_collision.pose)
+        node._solve_ik.assert_called_once()
+        self.assertEqual(node._solve_ik.call_args.args[0], "left_body")
+        node.pregrasp_candidates.assert_not_called()
+        node.plan_joint_motion.assert_not_called()
+
+    def test_model_code_selects_only_one_mode_per_stage(self):
+        node = self.node
+        node.use_model = True
+        node.model_modes = iter([False, True, True])
+        node.plan_cartesian.return_value = node.plan_shared_body_line.return_value = None
+        node.plan_rigid_retreat.return_value = None
+        for _ in range(2):
+            self.assertEqual(list(b.BoxNode.cartesian_candidates(node, {}, {}, {})), [])
+        self.assertEqual(list(b.BoxNode.retreat_candidates(node, {}, self.path)), [])
+        node.plan_cartesian.assert_called_once()
+        node.plan_shared_body_line.assert_called_once()
+        node.plan_rigid_retreat.assert_called_once_with({}, self.path, b.ARMS, True)
 
     def test_box_min_x_matches_unpadded_corners(self):
         from itertools import product

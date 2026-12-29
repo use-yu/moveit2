@@ -134,7 +134,8 @@ class Predictor:
     def distance(self, xyz):
         return np.linalg.norm((xyz - self.meta["origin"]) / [1, 1, 3], axis=-1)
 
-    def predict(self, xyz, count=8, steps=20, threshold=None, return_all=False, top_k=1):
+    def predict(self, xyz, count=8, steps=20, threshold=None, return_all=False, top_k=1,
+                *, check_coverage=True):
         """生成 count 个构型，按距中位数的距离排序。每个构型独立预测 top_k 个编码。"""
         xyz = np.asarray(xyz, dtype=float)
         if xyz.shape != (3,) or not np.isfinite(xyz).all():
@@ -147,9 +148,10 @@ class Predictor:
         half_x = np.abs(Rotation.from_quat(meta["xyzw"]).as_matrix()[0]) @ [0.311, 0.592, 0.395] / 2
         if xyz[0] - half_x < meta["min_x"]:
             return dict(success=False, reason="box_min_x")
-        nearest = np.linalg.norm(self.xyz - xyz, axis=1).min()
-        if self.distance(xyz) > self.radius + 1e-9 or nearest > meta["step_m"] + 1e-9:
-            return dict(success=None, reason="outside_coverage")
+        if check_coverage:
+            nearest = np.linalg.norm(self.xyz - xyz, axis=1).min()
+            if self.distance(xyz) > self.radius + 1e-9 or nearest > meta["step_m"] + 1e-9:
+                return dict(success=None, reason="outside_coverage")
         x = ((xyz - meta["mean"]) / meta["std"]).astype(np.float32)[None]
         prob = self.backend.classify(x)
         if not np.isfinite(prob):
