@@ -201,7 +201,7 @@ class Collector(b.BoxNode):
         for i, target in enumerate(b.spread_sorted_candidates(pairs, b.UNLOAD_PLACE_MAX_PAIR_PLANS), 1):
             yield "dual_arm", b.ARM_JOINTS, target, f"dual_arm 纯臂构型 {i}"
 
-        # 联动时一并沿用升降和腰部。无历史解时由原方法补入 0.1 m、30°。
+        # 联动时一并沿用升降和腰部。无历史解时使用 FIXED_SEED 的前两轴。
         restore_box()
         for group, names, target, _ in self.fixed_pregrasp_candidates(current, pregrasp, preferred, body_only=True):
             yield group, names, target, f"{group} {source}"

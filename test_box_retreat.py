@@ -731,11 +731,10 @@ class FixedSeedTests(unittest.TestCase):
         self.assertEqual([c.kwargs["timeout"] for c in calls], [b.IK_TIMEOUT_SEC] * 4)
         seeds = [c.args[3] for c in calls]
         for seed in seeds[:3]:
-            np.testing.assert_allclose(np.rad2deg([seed[n] for n in b.ARM_JOINTS]),
-                                       [19, -36, -81, -64, -29, -136, -20, 31, 76, 74, 29, -45])
+            self.assertEqual(tuple(seed[n] for n in b.ARM_JOINTS), b.FIXED_SEED[2:])
         for seed in seeds[:2]:
             self.assertEqual([seed[n] for n in b.TORSO_JOINTS], [.15, .15])
-        self.assertEqual([seeds[2][n] for n in b.TORSO_JOINTS], [0., np.pi / 6])
+        self.assertEqual(tuple(seeds[2][n] for n in b.TORSO_JOINTS), b.FIXED_SEED[:2])
         self.assertEqual(seeds[3], {**seeds[2], **left, **body})
 
     def test_no_right_lead(self):

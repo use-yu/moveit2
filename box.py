@@ -198,12 +198,17 @@ ARMS = (
 )
 GRASP_BASE_FRAMES = {frame: f"{link[0]}_base_link" for _, link, frame, _ in ARMS}
 ARM_JOINTS = tuple(f"{side}_arm_joint{i}" for side in "lr" for i in range(1, 7))
-FIXED_ARM_SEED = dict(zip(ARM_JOINTS, map(math.radians, (  # 输入 6、14 的双臂 IK 初值（度）
-    # 32, -51, -52, -78, -57, -136,
-    # -33, 47, 46, 86, 57, -45,
-    19, -36, -81, -64, -29, -136,
-    -20, 31, 76, 74, 29, -45,
-)), strict=True))
+TORSO_JOINTS = ("body_joint1", "body_joint2")
+
+# 输入 6、14 的预备位 IK 初值。纯双臂只取后 12 轴，躯干联动使用全部 14 轴。
+FIXED_SEED = (
+    0.141191508, 0.708996826,  # 升降（m）、腰部（rad）
+    0.200865667, -0.670739027, -1.322261176, -1.150706212, -0.654303918, -2.371644631,  # 左臂（rad）
+    -0.214983312, 0.58386149, 1.240092991, 1.316136796, 0.642241671, -0.787666309,      # 右臂（rad）
+)
+PREGRASP_TORSO_SEED = dict(zip(TORSO_JOINTS, FIXED_SEED[:2], strict=True))
+FIXED_ARM_SEED = dict(zip(ARM_JOINTS, FIXED_SEED[2:], strict=True))
+
 FORWARD_ARM_SEED = dict(zip(ARM_JOINTS, map(math.radians, (  # 输入 10、11 的双臂 IK 初值（度）
     11, -27, -88, -64, -37, -136,
     -11, 28, 88, 65, 36, -45,
@@ -216,11 +221,6 @@ FORWARD_BODY_SEED = {
         89, -48, -50, -79, -12, -138,
         -90, 50, 47, 84, 11, -47,
     )), strict=True)),
-}
-TORSO_JOINTS = ("body_joint1", "body_joint2")
-PREGRASP_TORSO_SEED = {
-    "body_joint1": 0.1,                 # 升降初值（m）
-    "body_joint2": math.radians(30.0),  # 腰部初值 +30°
 }
 RECOGNITION_LIFT_M = {"1": 0.0, "5": 0.15}  # 升降绝对位置，腰部均为 0 rad
 BODY_JOINTS = ("base_joint1", "base_joint2", "body_joint1", "body_joint2", "head_joint")
@@ -367,9 +367,9 @@ def predict_pick(pose):
     if not isfinite(prob) or prob < meta["threshold"]:
         raise ValueError(f"分类未通过，成功概率 {prob:.3f}")
 
-    # 升降 0 m、腰部 0 rad，双臂沿用菜单 6 的固定角度（已转弧度）。
+    # 菜单 28 使用完整的 14 轴固定构型作为去噪初值。
     lo, hi = np.asarray(meta["bounds"]).T
-    initial = np.array([0., 0., *(FIXED_ARM_SEED[k] for k in ARM_JOINTS)])
+    initial = np.array(FIXED_SEED)
     q = (2 * (initial - lo) / (hi - lo) - 1).astype(np.float32)[None]
     t = np.linspace(0, 1, 1001)
     alpha = np.cos((t + 0.008) / 1.008 * np.pi / 2) ** 2
