@@ -1899,7 +1899,7 @@ class BoxNode(Node):
                 break
 
         if trajectory is None:
-            if verbose:
+            if verbose or self.use_model:
                 error_name = (
                     _moveit_error_name(last_code)
                     if last_code is not None
@@ -1907,7 +1907,7 @@ class BoxNode(Node):
                 )
                 log.error(
                     f"[{group}] 笛卡尔直线 {attempts} 次规划均未达标："
-                    f"fraction={last_fraction:.3f} < {min_fraction}, "
+                    f"fraction={last_fraction:.3f}, 要求 ≥ {min_fraction}, "
                     f"error_code={last_code}({error_name}), "
                     f"total={(time.monotonic() - total_t0) * 1000.0:.3f} ms"
                 )
@@ -2013,6 +2013,8 @@ class BoxNode(Node):
                 )
                 solution = self._solve_ik(follow_group, follow_link, follower_pose, state, plan_frame=SCENE_FRAME)
                 if solution is None:
+                    if self.use_model:
+                        self.get_logger().error(f"联动直线 {follow_group} 跟随 IK 失败，进度 {progress:.1%}")
                     return None
                 if not all(name in solution and isfinite(solution[name])
                            and abs(solution[name] - state[name]) <= FOLLOWER_JOINT_STEP_RAD
@@ -2085,11 +2087,15 @@ class BoxNode(Node):
                     names = TORSO_JOINTS + names
                 solution = self._solve_ik(group, link, pair[frame], state, plan_frame=SCENE_FRAME)
                 if solution is None:
+                    if self.use_model:
+                        self.get_logger().error(f"后退采样点 {i}/{retreat.steps}，{group} IK 失败")
                     return None
                 for name in names:
                     limit = COLLISION_CHECK_STEP_M if name in LINEAR_JOINTS else FOLLOWER_JOINT_STEP_RAD
                     if (name not in solution or not isfinite(solution[name])
                             or abs(solution[name] - state[name]) > limit):
+                        if self.use_model:
+                            self.get_logger().error(f"后退采样点 {i}/{retreat.steps}，{name} 无效或关节步长超限")
                         return None
                     state[name] = solution[name]
             positions.append([state[name] for name in SHARED_PATH_JOINTS])
@@ -2276,6 +2282,9 @@ class BoxNode(Node):
     def plan_box_transfers(self, start, starts, moves):
         if not moves:
             return []
+        if self.use_model:
+            # 剩余动作包含当前段，构造后退起点失败时也能定位。
+            self.model_remaining = len(moves)
         label, offsets = moves[0]
         if offsets is None:
             try:
@@ -2320,6 +2329,7 @@ class BoxNode(Node):
                 log.error("模型编码长度与接近及搬运段数不一致")
                 return None
             log.info(f"模型预备位初值（m, rad）{np.round(list(seed.values()), 6).tolist()}，编码 {code}")
+            self.model_remaining = len(code)  # 首段为双臂直线接近
             self.model_modes = iter(bit == "1" for bit in code)
             candidates = self.fixed_pregrasp_candidates(current, pregrasp, seed, body_only=True)
         else:
@@ -2336,7 +2346,11 @@ class BoxNode(Node):
             lines = self.plan_box_lines(candidate, pregrasp, grasp, moves, cache)
             if lines is None:
                 if self.use_model:
-                    log.error(f"按模型编码 {code} 规划失败，停止抱箱")
+                    i = len(code) - self.model_remaining
+                    action = "双臂直线接近" if i == 0 else moves[i - 1][0]
+                    mode = "躯干联动" if code[i] == "1" else "纯双臂"
+                    log.error(f"模型抱箱规划失败，编码 {code} 第 {i + 1}/{len(code)} 段"
+                              f"「{action}」（{code[i]}，{mode}），停止抱箱")
                     return None
                 log.info(f"[unload] {label}：至少一段双臂直线不可行，换下一构型")
                 continue
@@ -2347,6 +2361,10 @@ class BoxNode(Node):
             log.info(f"[unload] {label}: {used_ms:.1f} ms "
                      f"({'planned' if preparation is not None else 'failed'})")
             if preparation is None or not self.validate_path(preparation, current):
+                if self.use_model:
+                    reason = "OMPL 规划失败" if preparation is None else "轨迹检查失败"
+                    log.error(f"移动到预备位失败，{reason}，停止抱箱")
+                    return None
                 continue
             endpoint = trajectory_state(current, preparation, -1)
             endpoint_delta = max(abs(endpoint[name] - candidate[name]) for name in names)
@@ -2360,13 +2378,16 @@ class BoxNode(Node):
                 if lines is None:
                     continue
             if not self.check_pregrasp_endpoint(endpoint, pregrasp, label):
+                if self.use_model:
+                    log.error("预备位终点 FK 检查失败，停止抱箱")
+                    return None
                 continue
             log.info(f"[unload] {label}：IK、左右 Cartesian、OMPL 均通过，已缓存 {len(lines) + 1} 段抱箱轨迹")
             return [
                 ("移动到预备位", preparation, current, None),
                 *lines,
             ]
-        log.error("模型预备位规划失败" if self.use_model else
+        log.error("模型预备位 IK 失败，停止抱箱" if self.use_model else
                   "[unload] 左点1/右点2 的纯臂及 dual_arm_body 候选全部失败")
         return None
 

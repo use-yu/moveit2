@@ -1069,6 +1069,31 @@ class RetreatTests(unittest.TestCase):
         node.plan_shared_body_line.assert_called_once()
         node.plan_rigid_retreat.assert_called_once_with({}, self.path, b.ARMS, True)
 
+    def test_model_failure_reports_exact_stage_without_backtracking(self):
+        node = self.node
+        node.use_model = True
+        node.plan_box_lines.side_effect = b.BoxNode.plan_box_lines.__get__(node)
+        node.plan_box_transfers.side_effect = b.BoxNode.plan_box_transfers.__get__(node)
+        node.fixed_pregrasp_candidates.return_value = [("dual_arm_body", b.SHARED_PATH_JOINTS, {}, "test")]
+        trajectory = b.RobotTrajectory()
+        trajectory.joint_trajectory.points = [b.JointTrajectoryPoint()]
+        code = "001000"
+        for height in (.6, .9):
+            moves = b.pick_transfer_moves(height, b.RELEASE_Z_M)
+            labels = ["双臂直线接近", *(label for label, _ in moves)]
+            for i, action in enumerate(labels):
+                with self.subTest(height=height, action=action), patch.object(b, "predict_pick", return_value=({}, code)):
+                    # 前 i 段成功，当前段无解。继续尝试会耗尽 side_effect。
+                    candidates = Mock(side_effect=[[trajectory]] * i + [[]])
+                    node.cartesian_candidates = node.retreat_candidates = candidates
+                    self.assertIsNone(b.BoxNode.plan_box_pick(node, {}, moves))
+                    error = node.get_logger().error.call_args.args[0]
+                    self.assertIn(f"编码 {code} 第 {i + 1}/6 段", error)
+                    self.assertIn(action, error)
+                    self.assertIn("躯干联动" if code[i] == "1" else "纯双臂", error)
+                    self.assertEqual(candidates.call_count, i + 1)
+        node.plan_joint_motion.assert_not_called()
+
     def test_box_min_x_matches_unpadded_corners(self):
         from itertools import product
         corners = np.array(list(product((-1, 1), repeat=3))) * np.array(b.BOX_SIZE_M) / 2

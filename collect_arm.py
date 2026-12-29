@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""按 1 cm 网格从中心向外采集椭球内的箱位，只规划不执行。
+"""按 1 cm 网格从长方体中心向外采集全部箱位，只规划不执行。
 
-python3 collect_arm.py                       # 持续扩张，Ctrl+C 停止，再运行续采
-python3 collect_arm.py --radius-cm 3         # 半轴 X、Y 各 3 cm，Z 为 9 cm
+python3 collect_arm.py                       # 追加到 pick2.json，Ctrl+C 停止，再运行续采
 python3 collect_arm.py --limit 1 --output /tmp/center.json
 
-
-从中心按 9(x²+y²)+z² 递增遍历 → 跳过 JSON 中已有的箱位（含无解）
+moveit_base_link 下箱体几何中心 X 0.7～0.9、Y -0.1～0.1、Z 0.6～1.5 m，含边界。
+从 (0.8, 0, 1.05) 按空间距离递增遍历 40131 个点 → 跳过 JSON 中已有的箱位（含无解）
+续采沿用文件头的起始关节和标定姿态，新文件才读取当前关节作为起点。
   ↓
 纯双臂（躯干保持当前位置）：指定双臂初值 → 其余纯臂候选
   ↓ 所有纯臂候选均未通过完整路径检查
@@ -18,11 +18,20 @@ python3 collect_arm.py --limit 1 --output /tmp/center.json
 耗时为单个箱位的总求解时间，四舍五入到毫秒。旧记录没有耗时字段。
 终点顺序为升降(m)、腰部(rad)、左臂和右臂各 6 轴(rad)。位串从接近开始，每段一位，
 1 表示规划包含腰部，0 表示纯臂。补抬或下降随箱高变化，按实际轨迹顺序记录。
+
+关闭日志
+ros2 launch \
+  --launch-prefix "bash -c 'exec \"\$@\" --ros-args --log-level error --disable-external-lib-logs' _" \
+  --launch-prefix-filter '^move_group$' \
+  g01_moveit_config demo.launch.py use_rviz:=false
+
+  python3 collect_arm.py 
+
 """
 import argparse
 import json
-import math
 import sys
+from itertools import product
 from pathlib import Path
 from time import monotonic
 
@@ -40,7 +49,8 @@ SIM_MARKER_XYZ_M = (0.06834, 0.030735, 0.72)
 SIM_MARKER_ROTVEC_RAD = (0.656389, 0.670438, -1.472261)
 OUTPUT = Path(__file__).resolve().parent / "arm_dataset" / "pick2.json"
 JOINTS = b.TORSO_JOINTS + b.ARM_JOINTS
-Z_RATIO = 3  # Z 半轴为 X、Y 的三倍，三个方向的网格间距仍为 1 cm
+BOUNDS_CM = ((70, 90), (-10, 10), (60, 150))
+GRID_CENTER_CM = tuple((lo + hi) // 2 for lo, hi in BOUNDS_CM)
 SAMPLE_TIMEOUT_SEC = 100.0  # 每个箱位的全部候选、直线和预备位规划共用
 
 
@@ -48,27 +58,16 @@ class SampleTimeout(TimeoutError):
     """当前箱位的求解时间耗尽。"""
 
 
-def offsets(radius_cm=None):
-    """按椭球半径排序，用整数平方距离避免壳层边界漏点。"""
-    yield (0, 0, 0)
-    r = 1
-    while radius_cm is None or r <= radius_cm:
-        shell = []
-        inner_sq = (Z_RATIO * (r - 1)) ** 2
-        outer_sq = (Z_RATIO * r) ** 2
-        for x in range(-r, r + 1):
-            y_max = math.isqrt(r*r - x*x)
-            for y in range(-y_max, y_max + 1):
-                xy = Z_RATIO**2 * (x*x + y*y)
-                inner = inner_sq - xy
-                z_min = math.isqrt(inner) + 1 if inner >= 0 else 0
-                for z in range(z_min, math.isqrt(outer_sq - xy) + 1):
-                    shell.append((xy + z*z, x, y, z))
-                    if z:
-                        shell.append((xy + z*z, x, y, -z))
-        for _, x, y, z in sorted(shell):
-            yield x, y, z
-        r += 1
+def grid_points(radius_cm=None):
+    """按距长方体中心的平方距离排序，同距离按 XYZ 顺序，输出绝对坐标（m）。"""
+    def distance_sq(point):
+        return sum((v - c) ** 2 for v, c in zip(point, GRID_CENTER_CM))
+
+    points = product(*(range(lo, hi + 1) for lo, hi in BOUNDS_CM))
+    for point in sorted(points, key=distance_sq):
+        if radius_cm is not None and distance_sq(point) > radius_cm ** 2:
+            break
+        yield tuple(v / 100 for v in point)
 
 
 def compact(values):
@@ -152,7 +151,7 @@ class Collector(b.BoxNode):
         marker = b.make_pose(SIM_MARKER_XYZ_M, b.Rotation.from_rotvec(SIM_MARKER_ROTVEC_RAD))
         result = self.marker_transforms({SIM_MARKER_ID: marker}, current)
         if result is None:
-            raise RuntimeError("无法计算采样中心")
+            raise RuntimeError("无法计算标定箱位")
         _, transforms, links, extrinsics = result
         _, center = self.marker_and_box(transforms[SIM_MARKER_ID])
         # 两臂分别保留手眼标定偏差，场景箱体采用右臂标定。
@@ -246,25 +245,45 @@ def encode(value):
 
 
 def collect(node, args):
-    current = node.read_joints()
-    if current is None:
-        raise RuntimeError("未收到完整的起始关节状态")
-    center, arms = node.origin(current)
-    print(f"[{b.SCENE_FRAME}] 标签 {SIM_MARKER_ID} 原始箱体最小 X = {b.box_min_x(center):.6f} m")
-    metadata = dict(frame=b.SCENE_FRAME, origin=compact(b.position_xyz(center)),
-                    xyzw=compact(b.pose_rotation(center).as_quat()), step_m=0.01,
-                    joints=JOINTS, units="m,rad", start=compact(current[k] for k in sorted(current)),
-                    min_x=b.BOX_MIN_X_LIMIT_M)
-    header = encode(metadata)[:-1] + b',"samples":[\n'
     path = args.output
     path.parent.mkdir(parents=True, exist_ok=True)
-    if not path.exists():
+    if path.exists():
+        with path.open("rb") as file:
+            header = file.readline()
+        saved = json.loads(header + b"]}")
+        names = sorted(b.ARM_JOINTS + b.BODY_JOINTS)
+        current = dict(zip(names, saved["start"], strict=True))
+    else:
+        saved = None
+        current = node.read_joints()
+        if current is None:
+            raise RuntimeError("未收到完整的起始关节状态")
+    # 文件 origin 保留原标定箱位。两臂从该箱位平移到目标点，姿态和标定偏差不变。
+    reference, arms = node.origin(current)
+    origin = b.position_xyz(reference)
+    rotation = b.pose_rotation(reference)
+    print(f"[{b.SCENE_FRAME}] 标签 {SIM_MARKER_ID} 原始箱体最小 X = {b.box_min_x(reference):.6f} m")
+    metadata = dict(frame=b.SCENE_FRAME, origin=compact(origin),
+                    xyzw=compact(rotation.as_quat()), step_m=0.01,
+                    joints=JOINTS, units="m,rad", start=compact(current[k] for k in sorted(current)),
+                    min_x=b.BOX_MIN_X_LIMIT_M)
+    if saved is None:
+        header = encode(metadata)[:-1] + b',"samples":[\n'
         with path.open("xb") as file:
             file.write(header + b"]}\n")
+    else:
+        saved_rotation = b.Rotation.from_quat(saved["xyzw"])
+        if (saved["frame"] != b.SCENE_FRAME or saved["joints"] != list(JOINTS)
+                or saved["units"] != "m,rad" or saved["step_m"] != 0.01
+                or saved["min_x"] != b.BOX_MIN_X_LIMIT_M
+                or np.linalg.norm(origin - saved["origin"]) > 1e-4
+                or (rotation.inv() * saved_rotation).magnitude() > 1e-4):
+            raise ValueError("已有文件的标定或配置不同，请用 --output 指定新文件")
+        rotation = saved_rotation
     # 每条记录单独占一行，只改写末尾的 ]}，大范围采集时不反复重写整个文件。
     with path.open("r+b") as file:
         if file.readline() != header:
-            raise ValueError("已有文件的采样中心或起始状态不同，请用 --output 指定新文件")
+            raise ValueError("采集文件头已变化，停止写入")
         count = 0
         completed = set()
         for line in file:
@@ -274,20 +293,24 @@ def collect(node, args):
             completed.add(tuple(compact(row[0])))
             count += 1
         else:
-            raise ValueError("已有 JSON 文件不完整，停止写入")
-        # 旧记录按球壳排序，新记录按椭球排序，不能再用记录数跳过前 N 个点。
+            # 旧采集文件可能在完整记录后的逗号处中断，只补全这一种可确认的结尾。
+            if not count or not line.endswith((b"],\n", b"],")):
+                raise ValueError("已有 JSON 文件不完整，停止写入")
+            file.seek(-2 if line.endswith(b"\n") else -1, 2)
+            file.write(b"\n]}\n")
+            file.flush()
+            print(f"已补全 JSON 文件尾，保留 {count} 条旧记录")
         index = count
         original = None
         touched = False
         try:
-            for offset in offsets(args.radius_cm):
+            for xyz in grid_points(args.radius_cm):
                 if not rclpy.ok():
                     break
-                delta = np.asarray(offset) / 100
-                pose = b.shifted_pose(center, delta)
-                xyz = compact(b.position_xyz(pose))
-                if tuple(xyz) in completed:
+                if xyz in completed:
                     continue
+                delta = np.asarray(xyz) - origin
+                pose = b.make_pose(xyz, rotation)
                 index += 1
                 if not touched and b.box_min_x(pose) >= b.BOX_MIN_X_LIMIT_M:
                     node.check_services()
@@ -319,7 +342,7 @@ def collect(node, args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--radius-cm", type=int, help="X、Y 最大半轴（整厘米），Z 为其三倍，默认持续扩张")
+    parser.add_argument("--radius-cm", type=int, help="可选，限制到长方体中心的距离（cm），默认采完整长方体")
     parser.add_argument("--limit", type=int, help="本次最多新增的采样点数")
     parser.add_argument("--output", type=Path, default=OUTPUT, help="JSON 路径，已有文件自动续采")
     args = parser.parse_args(remove_ros_args(sys.argv)[1:])
