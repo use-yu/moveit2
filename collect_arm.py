@@ -6,11 +6,12 @@ python3 collect_arm.py --limit 1 --output /tmp/center.json
 
 moveit_base_link 下箱体几何中心 X 0.7～0.9、Y -0.1～0.1、Z 0.6～1.5 m，含边界。
 从 (0.8, 0, 1.05) 按空间距离递增遍历 40131 个点 → 跳过 JSON 中已有的箱位（含无解）
-续采沿用文件头的起始关节和标定姿态，新文件才读取当前关节作为起点。
+续采沿用文件头的起始关节和标定姿态，从最后一条成功记录恢复预备位 IK 初值。
+无解和超时不更新初值。尚无成功记录时才用原固定初值。
   ↓
-纯双臂（躯干保持当前位置）：指定双臂初值 → 其余纯臂候选
+纯双臂（躯干保持起始位置）：上次成功的双臂 12 轴 → 其余纯臂候选
   ↓ 所有纯臂候选均未通过完整路径检查
-躯干联动：指定双臂初值＋升降 0.1 m、腰部 30° → 其余联动候选
+躯干联动：上次成功的全部 14 轴 → 其余联动候选
   ↓
 只保存第一个通过的结果，耗尽候选或超过 100 s 记 false。
 
@@ -91,6 +92,7 @@ class Collector(b.BoxNode):
         b.Node.__init__(self, "collect_arm")
         self.deadline = None
         self.fixed_seed = False
+        self.last_success = None
         self.select_marker(SIM_MARKER_ID)
         self.scene_boxes = {}
         self.scene_client = self.create_client(b.ApplyPlanningScene, "apply_planning_scene")
@@ -162,9 +164,11 @@ class Collector(b.BoxNode):
         return center, arms
 
     def pregrasp_candidates(self, current, pregrasp):
-        """先耗尽纯臂候选，再求躯干联动。各阶段第一次使用指定构型。"""
+        """两种模式各优先尝试上次成功的预备位，规划起点 current 不变。"""
         (lg, ll, lf, _), (rg, rl, rf, _) = b.ARMS
         left, right = b.ARM_JOINTS[:6], b.ARM_JOINTS[6:]
+        preferred = self.last_success or b.FIXED_ARM_SEED
+        source = "上次成功构型" if self.last_success else "首次固定初值"
 
         def restore_box():
             # 直线验证会移除箱体，仅在新一批预备位 IK 前恢复。
@@ -180,14 +184,14 @@ class Collector(b.BoxNode):
             )
 
         # 纯臂只替换 12 个手臂初值，不改变升降和腰部。
-        seed = {**current, **b.FIXED_ARM_SEED}
+        seed = {**current, **{k: preferred[k] for k in b.ARM_JOINTS}}
         lq = self._solve_ik(lg, ll, pregrasp[lf], seed, plan_frame=b.SCENE_FRAME)
         if lq is not None and all(k in lq for k in left):
             rq = self._solve_ik(rg, rl, pregrasp[rf], seed, plan_frame=b.SCENE_FRAME)
             if rq is not None and all(k in rq for k in right):
                 target = {k: lq[k] for k in left}
                 target.update({k: rq[k] for k in right})
-                yield "dual_arm", b.ARM_JOINTS, target, "dual_arm 固定初值"
+                yield "dual_arm", b.ARM_JOINTS, target, f"dual_arm {source}"
 
         attempts, limit = b.UNLOAD_PLACE_ARM_IK_ATTEMPTS, b.UNLOAD_PLACE_ARM_IK_MAX_SOLUTIONS
         left_solutions = sample(lg, ll, lf, left, current, attempts, limit, 101)
@@ -197,9 +201,10 @@ class Collector(b.BoxNode):
         for i, target in enumerate(b.spread_sorted_candidates(pairs, b.UNLOAD_PLACE_MAX_PAIR_PLANS), 1):
             yield "dual_arm", b.ARM_JOINTS, target, f"dual_arm 纯臂构型 {i}"
 
-        # 联动先用菜单 6 的 0.1 m、30° 和双臂固定初值，再按菜单 2 分层采样。
+        # 联动时一并沿用升降和腰部。无历史解时由原方法补入 0.1 m、30°。
         restore_box()
-        yield from self.fixed_pregrasp_candidates(current, pregrasp, b.FIXED_ARM_SEED, body_only=True)
+        for group, names, target, _ in self.fixed_pregrasp_candidates(current, pregrasp, preferred, body_only=True):
+            yield group, names, target, f"{group} {source}"
         bodies = sample("left_body", ll, lf, b.TORSO_JOINTS + left, current,
                         b.UNLOAD_PLACE_BODY_IK_ATTEMPTS, b.UNLOAD_PLACE_BODY_IK_MAX_SOLUTIONS, 1003)
         count = 0
@@ -286,11 +291,14 @@ def collect(node, args):
             raise ValueError("采集文件头已变化，停止写入")
         count = 0
         completed = set()
+        last_joints = None
         for line in file:
             if line == b"]}\n":
                 break
             row = json.loads(line.rstrip(b",\n"))
             completed.add(tuple(compact(row[0])))
+            if row[1] is not False:
+                last_joints = row[1]
             count += 1
         else:
             # 旧采集文件可能在完整记录后的逗号处中断，只补全这一种可确认的结尾。
@@ -300,6 +308,7 @@ def collect(node, args):
             file.write(b"\n]}\n")
             file.flush()
             print(f"已补全 JSON 文件尾，保留 {count} 条旧记录")
+        node.last_success = dict(zip(JOINTS, last_joints, strict=True)) if last_joints is not None else None
         index = count
         original = None
         touched = False
@@ -327,6 +336,8 @@ def collect(node, args):
                 file.seek(-3 if index == 1 else -4, 2)
                 file.write((b"" if index == 1 else b",\n") + record + b"\n]}\n")
                 file.flush()
+                if result[0] is not False:
+                    node.last_success = dict(zip(JOINTS, result[0], strict=True))
                 print(index, record.decode(), flush=True)
                 if node.scene_boxes:
                     node.apply_scene(b.CollisionObject(id=b.BOX_ID, operation=b.CollisionObject.REMOVE))
