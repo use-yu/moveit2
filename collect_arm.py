@@ -1,15 +1,21 @@
 #!/usr/bin/env python3
-"""只运行 box.py 菜单 2 的规划，按 1 cm 球壳采集，不执行运动。
+"""按 1 cm 网格从中心向外采集椭球内的箱位，只规划不执行。
 
 python3 collect_arm.py                       # 持续扩张，Ctrl+C 停止，再运行续采
-python3 collect_arm.py --radius-cm 3         # 只采半径 3 cm 内的网格点
+python3 collect_arm.py --radius-cm 3         # 半轴 X、Y 各 3 cm，Z 为 9 cm
 python3 collect_arm.py --limit 1 --output /tmp/center.json
 
 
-预备位 IK 采样与排序：
-再由 Python 用固定随机种子在参与关节限位内均匀采样，有效解按相对本组初值的关节差平方和升序排列，
+从中心按 9(x²+y²)+z² 递增遍历 → 跳过 JSON 中已有的箱位（含无解）
+  ↓
+纯双臂（躯干保持当前位置）：指定双臂初值 → 其余纯臂候选
+  ↓ 所有纯臂候选均未通过完整路径检查
+躯干联动：指定双臂初值＋升降 0.1 m、腰部 30° → 其余联动候选
+  ↓
+只保存第一个通过的结果，耗尽候选或超过 100 s 记 false。
 
-samples 每项为 [箱中心 xyz(m), 预备位轨迹终点, 腰部联动位串] 或 [xyz, false]。
+新增 samples 为 [箱中心 xyz(m), 预备位轨迹终点, 腰部联动位串, 耗时秒] 或 [xyz, false, 耗时秒]。
+耗时为单个箱位的总求解时间，四舍五入到毫秒。旧记录没有耗时字段。
 终点顺序为升降(m)、腰部(rad)、左臂和右臂各 6 轴(rad)。位串从接近开始，每段一位，
 1 表示规划包含腰部，0 表示纯臂。补抬或下降随箱高变化，按实际轨迹顺序记录。
 """
@@ -34,6 +40,7 @@ SIM_MARKER_XYZ_M = (0.06834, 0.030735, 0.72)
 SIM_MARKER_ROTVEC_RAD = (0.656389, 0.670438, -1.472261)
 OUTPUT = Path(__file__).resolve().parent / "arm_dataset" / "pick2.json"
 JOINTS = b.TORSO_JOINTS + b.ARM_JOINTS
+Z_RATIO = 3  # Z 半轴为 X、Y 的三倍，三个方向的网格间距仍为 1 cm
 SAMPLE_TIMEOUT_SEC = 100.0  # 每个箱位的全部候选、直线和预备位规划共用
 
 
@@ -42,18 +49,20 @@ class SampleTimeout(TimeoutError):
 
 
 def offsets(radius_cm=None):
-    """整厘米格点，逐层枚举 (r-1)² < x²+y²+z² <= r²，每层按距离排序。"""
+    """按椭球半径排序，用整数平方距离避免壳层边界漏点。"""
     yield (0, 0, 0)
     r = 1
     while radius_cm is None or r <= radius_cm:
         shell = []
+        inner_sq = (Z_RATIO * (r - 1)) ** 2
+        outer_sq = (Z_RATIO * r) ** 2
         for x in range(-r, r + 1):
             y_max = math.isqrt(r*r - x*x)
             for y in range(-y_max, y_max + 1):
-                xy = x*x + y*y
-                inner = (r-1)**2 - xy
+                xy = Z_RATIO**2 * (x*x + y*y)
+                inner = inner_sq - xy
                 z_min = math.isqrt(inner) + 1 if inner >= 0 else 0
-                for z in range(z_min, math.isqrt(r*r - xy) + 1):
+                for z in range(z_min, math.isqrt(outer_sq - xy) + 1):
                     shell.append((xy + z*z, x, y, z))
                     if z:
                         shell.append((xy + z*z, x, y, -z))
@@ -153,6 +162,58 @@ class Collector(b.BoxNode):
             arms[frame] = self.marker_and_box(transform)[1]
         return center, arms
 
+    def pregrasp_candidates(self, current, pregrasp):
+        """先耗尽纯臂候选，再求躯干联动。各阶段第一次使用指定构型。"""
+        (lg, ll, lf, _), (rg, rl, rf, _) = b.ARMS
+        left, right = b.ARM_JOINTS[:6], b.ARM_JOINTS[6:]
+
+        def restore_box():
+            # 直线验证会移除箱体，仅在新一批预备位 IK 前恢复。
+            if not self.scene_boxes:
+                self.apply_scene(*self.pick_obstacles)
+
+        def sample(group, link, frame, names, state, attempts, limit, seed_offset):
+            restore_box()
+            return self._solve_ik_candidates_from_seed(
+                group, link, pregrasp[frame], names, state, plan_frame=b.SCENE_FRAME,
+                n_attempts=attempts, max_solutions=limit, perturb_joint_names=names,
+                random_seed=b.UNLOAD_PLACE_IK_RANDOM_SEED + seed_offset, avoid_collisions=True,
+            )
+
+        # 纯臂只替换 12 个手臂初值，不改变升降和腰部。
+        seed = {**current, **b.FIXED_ARM_SEED}
+        lq = self._solve_ik(lg, ll, pregrasp[lf], seed, plan_frame=b.SCENE_FRAME)
+        if lq is not None and all(k in lq for k in left):
+            rq = self._solve_ik(rg, rl, pregrasp[rf], seed, plan_frame=b.SCENE_FRAME)
+            if rq is not None and all(k in rq for k in right):
+                target = {k: lq[k] for k in left}
+                target.update({k: rq[k] for k in right})
+                yield "dual_arm", b.ARM_JOINTS, target, "dual_arm 固定初值"
+
+        attempts, limit = b.UNLOAD_PLACE_ARM_IK_ATTEMPTS, b.UNLOAD_PLACE_ARM_IK_MAX_SOLUTIONS
+        left_solutions = sample(lg, ll, lf, left, current, attempts, limit, 101)
+        right_solutions = sample(rg, rl, rf, right, current, attempts, limit, 202)
+        pairs = [{**lq, **rq} for lq in left_solutions for rq in right_solutions]
+        pairs.sort(key=lambda q: b.joint_distance_squared(q, current, b.ARM_JOINTS))
+        for i, target in enumerate(b.spread_sorted_candidates(pairs, b.UNLOAD_PLACE_MAX_PAIR_PLANS), 1):
+            yield "dual_arm", b.ARM_JOINTS, target, f"dual_arm 纯臂构型 {i}"
+
+        # 联动先用菜单 6 的 0.1 m、30° 和双臂固定初值，再按菜单 2 分层采样。
+        restore_box()
+        yield from self.fixed_pregrasp_candidates(current, pregrasp, b.FIXED_ARM_SEED, body_only=True)
+        bodies = sample("left_body", ll, lf, b.TORSO_JOINTS + left, current,
+                        b.UNLOAD_PLACE_BODY_IK_ATTEMPTS, b.UNLOAD_PLACE_BODY_IK_MAX_SOLUTIONS, 1003)
+        count = 0
+        for i, lq in enumerate(bodies, 1):
+            followers = sample(rg, rl, rf, right, {**current, **lq},
+                               b.UNLOAD_PLACE_RIGHT_IK_ATTEMPTS_PER_BODY,
+                               b.UNLOAD_PLACE_RIGHT_IK_MAX_SOLUTIONS_PER_BODY, 2100 + i)
+            for j, rq in enumerate(followers, 1):
+                yield "dual_arm_body", JOINTS, {**lq, **rq}, f"dual_arm_body 左侧构型{i}，右候选解{j}"
+                count += 1
+                if count >= b.UNLOAD_PLACE_MAX_PAIR_PLANS:
+                    return
+
     def plan_sample(self, current, pose, arms, delta):
         self.deadline = monotonic() + SAMPLE_TIMEOUT_SEC
         try:
@@ -205,36 +266,41 @@ def collect(node, args):
         if file.readline() != header:
             raise ValueError("已有文件的采样中心或起始状态不同，请用 --output 指定新文件")
         count = 0
+        completed = set()
         for line in file:
             if line == b"]}\n":
                 break
-            json.loads(line.rstrip(b",\n"))
+            row = json.loads(line.rstrip(b",\n"))
+            completed.add(tuple(compact(row[0])))
             count += 1
         else:
             raise ValueError("已有 JSON 文件不完整，停止写入")
-        points = offsets(args.radius_cm)
-        for _ in range(count):
-            if next(points, None) is None:
-                return
+        # 旧记录按球壳排序，新记录按椭球排序，不能再用记录数跳过前 N 个点。
+        index = count
         original = None
         touched = False
         try:
-            for index, offset in enumerate(points, count + 1):
+            for offset in offsets(args.radius_cm):
                 if not rclpy.ok():
                     break
                 delta = np.asarray(offset) / 100
                 pose = b.shifted_pose(center, delta)
                 xyz = compact(b.position_xyz(pose))
+                if tuple(xyz) in completed:
+                    continue
+                index += 1
                 if not touched and b.box_min_x(pose) >= b.BOX_MIN_X_LIMIT_M:
                     node.check_services()
                     original = node.original_box()
                     touched = True
+                started = monotonic()
                 try:
                     result = node.plan_sample(current, pose, arms, delta)
                 except SampleTimeout:
                     print(f"第 {index} 个箱位求解超过 {SAMPLE_TIMEOUT_SEC:g} s，记录为无解", file=sys.stderr)
                     result = [False]
-                record = encode([xyz, *result])
+                elapsed_s = round(monotonic() - started, 3)
+                record = encode([xyz, *result, elapsed_s])
                 file.seek(-3 if index == 1 else -4, 2)
                 file.write((b"" if index == 1 else b",\n") + record + b"\n]}\n")
                 file.flush()
@@ -253,7 +319,7 @@ def collect(node, args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--radius-cm", type=int, help="最大半径（整厘米），默认持续向外扩张")
+    parser.add_argument("--radius-cm", type=int, help="X、Y 最大半轴（整厘米），Z 为其三倍，默认持续扩张")
     parser.add_argument("--limit", type=int, help="本次最多新增的采样点数")
     parser.add_argument("--output", type=Path, default=OUTPUT, help="JSON 路径，已有文件自动续采")
     args = parser.parse_args(remove_ros_args(sys.argv)[1:])
