@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
-"""比较三种抱箱规划方式，只规划，不执行机器人动作。
+"""比较所选抱箱规划方式，只规划，不执行机器人动作。
 
+python3 collect_test.py --nums 10 --methods table model
 python3 collect_test.py --nums 10 --seed 42
 python3 collect_test.py --nums 10 --outside
 python3 collect_test.py --nums 2 --output /tmp/compare.jsonl
 
 --outside 只采原椭球外的壳层，X、Y 各向两侧扩 5 cm，Z 向两侧扩 25 cm。
-仅在 --outside 模式下跳过模型的训练范围检查，保留箱体最小 X 限制和分类阈值。
+所有采样模式均跳过模型的训练范围检查，保留箱体最小 X 限制和分类阈值。
 pick2.json → 在已采集的椭球半径及 XYZ 极值内连续均匀采样，姿态不变
   ├─ table：欧氏距离最近的一条记录 → 14 轴初值 + 联动编码（遇 false 直接失败）
-  ├─ model：ONNX 分类 → 扩散生成一组初值 → GRU 概率最高的一串编码
+  ├─ model：ONNX 分类 → 默认生成 8 组构型及各自的最高概率编码 → 按四项加权成本选一组
+  │  双臂预备位 FK 位置误差 50%、姿态误差 25%、(1 - 编码置信度) 15%、当前关节距离 10%。
+  │  每项在有效候选间归一化到 [0, 1]，总成本最低者只规划一次。
   └─ fixed：首轮用菜单 6 固定初值，后续轮次由 Python 在 URDF 限位内均匀重采样。
      每轮先纯双臂再躯干联动，保留直线回溯；完整规划成功即停，最多 10 轮。
      这是预备位的整轮重试，不会重新开启 KDL 内部扰动。
@@ -34,7 +37,6 @@ from rclpy.utilities import remove_ros_args
 from scipy.spatial import cKDTree
 
 import box as b
-import ik_test as ik
 from collect_arm import Collector, JOINTS, OUTPUT, SAMPLE_TIMEOUT_SEC, SampleTimeout
 
 # predict.py 以独立脚本方式导入同目录的 arm_sampling。
@@ -43,10 +45,56 @@ from predict import Predictor
 
 METHODS = ("table", "model", "fixed")
 OUTSIDE_MARGIN_M = np.array([0.05, 0.05, 0.25])
+MODEL_WEIGHTS = dict(fk_position=0.50, fk_orientation=0.25, code_confidence=0.15, joint_distance=0.10)
+
+
+def choose_model_candidate(candidates, bounds, current, pregrasp, forward_poses):
+    """用实际预备位目标给每组构型打分，每次 FK 同时求左右 TCP。"""
+    links = [link for _, link, _, _ in b.ARMS]
+    targets = [pregrasp[frame] for _, _, frame, _ in b.ARMS]
+    start = np.array([current[name] for name in JOINTS])
+    lo, hi = np.asarray(bounds, dtype=float).T
+    valid, costs = [], []
+    for index, candidate in enumerate(candidates, 1):
+        q = np.asarray(candidate["joints"], dtype=float)
+        confidence = candidate["waist_probability"]
+        if q.shape != start.shape or not np.isfinite(q).all() or not 0 <= confidence <= 1:
+            continue
+        state = {**current, **dict(zip(JOINTS, q.tolist()))}
+        poses = forward_poses(state, links)
+        if poses is None:
+            continue
+        position, orientation = [], []
+        for link, target in zip(links, targets):
+            actual = poses[link]
+            position.append(np.linalg.norm(b.position_xyz(actual) - b.position_xyz(target)))
+            orientation.append((b.pose_rotation(target).inv() * b.pose_rotation(actual)).magnitude())
+        distance = np.linalg.norm((q - start) / (hi - lo))
+        metrics = (np.mean(position), np.mean(orientation), 1 - confidence, distance)
+        if np.isfinite(metrics).all():
+            valid.append((index, candidate))
+            costs.append(metrics)
+    if not valid:
+        return None
+
+    # 误差和距离越小越好，编码联合概率越高越好。同值指标不影响排名。
+    costs = np.asarray(costs)
+    span = np.ptp(costs, axis=0)
+    normalized = np.divide(costs - costs.min(axis=0), span, out=np.zeros_like(costs), where=span > 1e-12)
+    scores = normalized @ np.array(list(MODEL_WEIGHTS.values()))
+    best = int(np.argmin(scores))
+    index, candidate = valid[best]
+    details = dict(candidate_index=index, candidate_count=len(candidates), valid_count=len(valid),
+                   score=float(scores[best]), fk_position_mm=float(costs[best, 0] * 1000),
+                   fk_orientation_deg=float(np.degrees(costs[best, 1])),
+                   waist_probability=candidate["waist_probability"], joint_distance=float(costs[best, 3]))
+    return candidate, details
 
 
 def joint_limits():
     """读取 G01 位置限位，不使用 box.py 的自定义采样区间。"""
+    import ik_test as ik
+
     joints = ik.parse_urdf_joints(ik.expand_xacro(ik.URDF_XACRO))
     limits = {j.name: (j.lower, j.upper) for j in joints.values() if j.name in JOINTS}
     for name in JOINTS:
@@ -120,16 +168,33 @@ class PlanningClient:
 
 
 class Comparison(Collector):
-    def __init__(self):
+    def __init__(self, methods=METHODS):
         super().__init__()
         self.plan_client = PlanningClient(self.plan_client)
-        self.limits = joint_limits()
+        if "fixed" in methods:
+            self.limits = joint_limits()
 
     def pregrasp_candidates(self, current, pregrasp):
         if self.method != "fixed":
-            # 查表、模型都只用一组 14 轴初值校正一次。
+            # 直接复用规划器生成的预备位，保留左右臂各自的手眼标定偏差。
+            choice = self.prediction
+            if self.method == "model":
+                started = monotonic()
+                selected = choose_model_candidate(choice["candidates"], self.bounds, current,
+                                                  pregrasp, self.forward_poses)
+                self.selection["selection_ms"] = round(self.selection["selection_ms"] + (monotonic() - started) * 1000, 3)
+                if selected is None:
+                    self.failure = "no_valid_fk_candidate"
+                    return
+                choice, details = selected
+                self.selection.update(details)
+            q = choice["joints"]
+            self.code = choice["waist_code"]
+            if len(q) != len(JOINTS) or not np.isfinite(q).all() or not set(self.code) <= {"0", "1"}:
+                raise ValueError("初值或联动编码无效")
+            self.selection["code"] = self.code
             self.failure = "pregrasp_ik"
-            yield from self.fixed_pregrasp_candidates(current, pregrasp, self.seed_joints, body_only=True)
+            yield from self.fixed_pregrasp_candidates(current, pregrasp, dict(zip(JOINTS, q)), body_only=True)
             return
 
         (lg, ll, lf, _), (rg, rl, rf, _) = b.ARMS
@@ -209,7 +274,7 @@ class Comparison(Collector):
                 and self.validate_path(path, start, retreat=retreat, progress=progress)):
             yield path
 
-    def trial(self, method, current, pose, arms, delta, table, model, *, outside=False):
+    def trial(self, method, current, pose, arms, delta, table, model):
         self.method = method
         self.plan_client.single = method != "fixed"
         self.failure = "no_complete_plan"
@@ -225,19 +290,18 @@ class Comparison(Collector):
             if method != "fixed":
                 xyz = b.position_xyz(pose)
                 prediction = (table.lookup(xyz) if method == "table" else
-                              model.predict(xyz, count=1, top_k=1, check_coverage=not outside))
+                              model.predict(xyz, return_all=True, top_k=1, sort_by_median=False,
+                                            check_coverage=False))
                 info["selection_ms"] = round((monotonic() - start) * 1000, 3)
-                for key in ("nearest_xyz", "distance_mm", "probability", "waist_probability"):
+                for key in ("nearest_xyz", "distance_mm", "probability"):
                     if key in prediction:
                         info[key] = prediction[key]
                 if not prediction["success"]:
                     return dict(info, reason=prediction["reason"])
-                q = prediction["joints"]
-                self.code = prediction["waist_code"]
-                if len(q) != len(JOINTS) or not np.isfinite(q).all() or not set(self.code) <= {"0", "1"}:
-                    raise ValueError("初值或联动编码无效")
-                self.seed_joints = dict(zip(JOINTS, q))
-                info["code"] = self.code
+                self.selection = info
+                self.prediction = prediction
+                if method == "model":
+                    self.bounds = model.meta["bounds"]
             result = self._plan_sample(current, pose, arms, delta)
             if monotonic() >= self.deadline:
                 raise SampleTimeout
@@ -252,9 +316,9 @@ class Comparison(Collector):
             self.deadline = None
 
 
-def summary(records):
+def summary(records, methods=METHODS):
     stats = {}
-    for method in METHODS:
+    for method in methods:
         trials = [row[method] for row in records]
         passed = [r["seconds"] for r in trials if r["success"]]
         elapsed = [r["seconds"] for r in trials]
@@ -267,6 +331,7 @@ def summary(records):
 
 
 def compare(node, args, table, model, stream):
+    methods = args.methods
     node.check_services()
     current = node.read_joints()
     if current is None:
@@ -284,9 +349,13 @@ def compare(node, args, table, model, stream):
         print(json.dumps(row, ensure_ascii=False, allow_nan=False, separators=(",", ":")),
               file=stream, flush=True)
 
-    metadata = dict(seed=args.seed, nums=args.nums, current=current, xyzw=table.rotation.as_quat().tolist(),
-                    run_id=model.meta["run_id"], timeout_s=SAMPLE_TIMEOUT_SEC,
-                    fixed_max_rounds=b.FIXED_PICK_IK_ROUNDS, fixed_retry="uniform_urdf")
+    metadata = dict(seed=args.seed, nums=args.nums, methods=methods, current=current,
+                    xyzw=table.rotation.as_quat().tolist(), timeout_s=SAMPLE_TIMEOUT_SEC)
+    if "model" in methods:
+        metadata["run_id"] = model.meta["run_id"]
+        metadata["model_weights"] = MODEL_WEIGHTS
+    if "fixed" in methods:
+        metadata.update(fixed_max_rounds=b.FIXED_PICK_IK_ROUNDS, fixed_retry="uniform_urdf")
     if args.outside:
         metadata.update(outside=True, outside_margin_m=OUTSIDE_MARGIN_M.tolist())
     save(metadata)
@@ -295,21 +364,25 @@ def compare(node, args, table, model, stream):
             pose = b.make_pose(xyz, table.rotation)
             delta = xyz - table.origin
             # 箱位、模型和重试各自独立；上一点提前成功不会改变下一点的初值。
-            node.retry_rng = np.random.default_rng([args.seed, i, 1])
-            order = METHODS[i % 3:] + METHODS[:i % 3]
+            if "fixed" in methods:
+                node.retry_rng = np.random.default_rng([args.seed, i, 1])
+            offset = i % len(methods)
+            order = methods[offset:] + methods[:offset]
             row = dict(index=i + 1, xyz=xyz.tolist())
             print(f"[{i+1}/{args.nums}] XYZ={xyz.round(6).tolist()}", flush=True)
             for method in order:
                 start = monotonic()
-                result = node.trial(method, current, pose, arms, delta, table, model,
-                                    outside=args.outside)
+                result = node.trial(method, current, pose, arms, delta, table, model)
                 result["seconds"] = round(monotonic() - start, 6)
                 if method == "fixed":
                     result["rounds"] = node.rounds
                 row[method] = result
-                rounds = f" rounds={node.rounds}" if method == "fixed" else ""
+                detail = f" rounds={node.rounds}" if method == "fixed" else ""
+                if "candidate_index" in result:
+                    detail = (f" candidate={result['candidate_index']}/{result['candidate_count']}"
+                              f" score={result['score']:.4f}")
                 print(f"  {method:5} success={result['success']} time={result['seconds']:.4f}s "
-                      f"{result.get('reason', '')} {result.get('code', '')}{rounds}", flush=True)
+                      f"{result.get('reason', '')} {result.get('code', '')}{detail}", flush=True)
                 if node.scene_boxes:
                     node.apply_scene(b.CollisionObject(id=b.BOX_ID, operation=b.CollisionObject.REMOVE))
             save(row)
@@ -320,34 +393,47 @@ def compare(node, args, table, model, stream):
         elif node.scene_boxes:
             node.apply_scene(b.CollisionObject(id=b.BOX_ID, operation=b.CollisionObject.REMOVE))
         if records:
-            stats = summary(records)
-            save(dict(summary=stats))
+            stats = summary(records, methods)
+            report = dict(summary=stats)
+            if "model" in methods and "table" in methods:
+                report["model_success_table_failure"] = sum(
+                    row["model"]["success"] and not row["table"]["success"] for row in records
+                )
+            save(report)
             print("方法     成功/总数   成功率    平均(s)   中位(s)   成功平均(s)")
             for method, item in stats.items():
                 avg = item["success_mean_s"]
                 print(f"{method:6} {item['success']:4}/{item['total']:<4} {item['success_rate']:7.2%} "
                       f"{item['mean_s']:9.4f} {item['median_s']:9.4f} {avg if avg is not None else '-'}")
+            if "model_success_table_failure" in report:
+                print(f"模型成功、查表失败的箱位数 {report['model_success_table_failure']}/{len(records)}")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--nums", "--count", type=int, default=10, help="三种方法共用的随机箱位数量")
+    parser.add_argument("--methods", nargs="+", choices=METHODS, default=METHODS,
+                        help="选择对比方法，默认全部。仅查表和 ONNX 用 --methods table model")
+    parser.add_argument("--nums", "--count", type=int, default=10, help="所选方法共用的随机箱位数量")
     parser.add_argument("--outside", action="store_true",
                         help="仅在原椭球外采样，X、Y 各外扩 5 cm，Z 外扩 25 cm")
     parser.add_argument("--seed", type=int, default=42, help="箱位、扩散模型和基线重试的随机种子")
     parser.add_argument("--output", type=Path, help="新 JSONL 文件，默认按时间命名")
     args = parser.parse_args(remove_ros_args(sys.argv)[1:])
+    if len(set(args.methods)) != len(args.methods):
+        parser.error("--methods 中的方法不能重复")
     if args.nums < 1 or args.seed < 0:
         parser.error("样本数量须大于零，随机种子须非负")
     output = args.output or OUTPUT.with_name(datetime.now().strftime("compare_%Y%m%d_%H%M%S.jsonl"))
     table = Table(OUTPUT)
-    model = Predictor(backend="onnx", seed=args.seed)
-    if (model.meta["joints"] != list(JOINTS) or
-            not np.allclose(model.meta["origin"], table.origin) or
-            not np.allclose(model.meta["xyzw"], table.rotation.as_quat())):
-        raise ValueError("模型关节顺序或箱体基准位姿与查表数据不一致")
+    model = None
+    if "model" in args.methods:
+        model = Predictor(backend="onnx", seed=args.seed)
+        if (model.meta["joints"] != list(JOINTS) or
+                not np.allclose(model.meta["origin"], table.origin) or
+                not np.allclose(model.meta["xyzw"], table.rotation.as_quat())):
+            raise ValueError("模型关节顺序或箱体基准位姿与查表数据不一致")
     rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
-    node = Comparison()
+    node = Comparison(args.methods)
     try:
         output.parent.mkdir(parents=True, exist_ok=True)
         print(f"结果文件 {output}", flush=True)

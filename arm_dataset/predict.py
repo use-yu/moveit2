@@ -135,8 +135,8 @@ class Predictor:
         return np.linalg.norm((xyz - self.meta["origin"]) / [1, 1, 3], axis=-1)
 
     def predict(self, xyz, count=8, steps=20, threshold=None, return_all=False, top_k=1,
-                *, check_coverage=True):
-        """生成 count 个构型，按距中位数的距离排序。每个构型独立预测 top_k 个编码。"""
+                *, check_coverage=True, sort_by_median=True):
+        """默认按距中位数的距离排序。外部使用 FK 评分时可保留原始生成顺序。"""
         xyz = np.asarray(xyz, dtype=float)
         if xyz.shape != (3,) or not np.isfinite(xyz).all():
             raise ValueError("XYZ 必须为三个有限数值")
@@ -159,10 +159,10 @@ class Predictor:
         if prob < limit:
             return dict(success=False, probability=prob, reason="classifier")
 
-        # 一次扩散生成所有候选。先排序后编码，保持编码与关节构型一一对应。
+        # 一次扩散生成所有候选，每个构型与其编码一一对应。
         noise = self.rng.standard_normal((count, 14), dtype=np.float32)
         samples = self.backend.sample(x, meta["bounds"], steps, count, noise)
-        joints = rank(samples, meta["bounds"])[0]
+        joints = rank(samples, meta["bounds"])[0] if sort_by_median else samples[0]
         features = waist_features(np.repeat(x, count, axis=0), joints, meta["bounds"])
         probabilities = self.backend.codes(features)
         if probabilities.shape != (count, len(CODES)) or not np.isfinite(probabilities).all():
