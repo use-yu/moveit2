@@ -247,8 +247,8 @@ Visualization Manager:
         Goal State Color: 250; 128; 0
         Interactive Marker Size: 0.30000001192092896
         Joint Violation Color: 255; 0; 255
-        Planning Group: dual_arm
-        Query Goal State: false
+        Planning Group: right_arm
+        Query Goal State: true
         Query Start State: false
         Show Workspace: false
         Start State Alpha: 1
@@ -657,15 +657,15 @@ Visualization Manager:
         moveit_base_link:
           Value: true
         r_JZ:
-          Value: false
+          Value: true
         r_acc:
           Value: false
         r_base_link:
           Value: false
         r_box:
-          Value: true
-        r_tag:
           Value: false
+        r_tag:
+          Value: true
         r_tool:
           Value: false
         world:
@@ -762,25 +762,25 @@ Visualization Manager:
   Views:
     Current:
       Class: rviz_default_plugins/Orbit
-      Distance: 2.016716718673706
+      Distance: 2.664302349090576
       Enable Stereo Rendering:
         Stereo Eye Separation: 0.05999999865889549
         Stereo Focal Distance: 1
         Swap Stereo Eyes: false
         Value: false
       Focal Point:
-        X: 0.49865904450416565
-        Y: -0.0774373933672905
-        Z: 1.1533983945846558
+        X: 1.2462568283081055
+        Y: -0.9596136808395386
+        Z: 0.7460010647773743
       Focal Shape Fixed Size: false
       Focal Shape Size: 0.05000000074505806
       Invert Z Axis: false
       Name: Current View
       Near Clip Distance: 0.009999999776482582
-      Pitch: 0.009796000085771084
+      Pitch: 0.014795332215726376
       Target Frame: world
       Value: Orbit (rviz_default_plugins)
-      Yaw: 0.06412234157323837
+      Yaw: 1.7559332847595215
     Saved: ~
 Window Geometry:
   Displays:

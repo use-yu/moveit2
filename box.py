@@ -161,7 +161,7 @@ MARKER_SAMPLE_COUNT = 10
 MARKER_CALIBRATIONS = {
     0: {
         "MARKER_FROM_POS_M": (0.0615, 0.296, 0.393),
-        "BOX_RPY_DEG": (0.2, -2.5, -0.5),
+        "BOX_RPY_DEG": (0.2, -1.5, -0.5),
     },
     1: {  
         "MARKER_FROM_POS_M": (0.0605, 0.295, 0.393),
@@ -203,12 +203,19 @@ TORSO_JOINTS = ("body_joint1", "body_joint2")
 
 # 输入 6、14 的预备位 IK 初值。纯双臂只取后 12 轴，躯干联动使用全部 14 轴。
 FIXED_SEED = (
-    0.141191508, 0.708996826,  # 升降（m）、腰部（rad）
-    0.200865667, -0.670739027, -1.322261176, -1.150706212, -0.654303918, -2.371644631,  # 左臂（rad）
-    -0.214983312, 0.58386149, 1.240092991, 1.316136796, 0.642241671, -0.787666309,      # 右臂（rad）
+    0.15, 0.708996826,  # 升降（m）、腰部（rad）
+    *map(math.radians, (4, -22, -85, -68, -42, -140)),  # 左臂 1～6（度）
+    *map(math.radians, (0, 35, 81, 69, 46, 42)),        # 右臂 1～6（度）
 )
 PREGRASP_TORSO_SEED = dict(zip(TORSO_JOINTS, FIXED_SEED[:2], strict=True))
 FIXED_ARM_SEED = dict(zip(ARM_JOINTS, FIXED_SEED[2:], strict=True))
+
+# 输入 28 保留原有的模型去噪初值，独立于输入 6、14 的 IK 初值。
+MODEL_FIXED_SEED = (
+    0.15, 0.708996826,
+    0.366519, -1.378810, 0.0174533, 1.448623, 1.221730, 0.802851,
+    -0.226893, 1.291544, 0.0174533, -1.291544, -1.343904, -2.513274,
+)
 
 FORWARD_ARM_SEED = dict(zip(ARM_JOINTS, map(math.radians, (  # 输入 10、11 的双臂 IK 初值（度）
     11, -27, -88, -64, -37, -136,
@@ -370,7 +377,7 @@ def predict_pick(pose):
 
     # 菜单 28 使用完整的 14 轴固定构型作为去噪初值。
     lo, hi = np.asarray(meta["bounds"]).T
-    initial = np.array(FIXED_SEED)
+    initial = np.array(MODEL_FIXED_SEED)
     q = (2 * (initial - lo) / (hi - lo) - 1).astype(np.float32)[None]
     t = np.linspace(0, 1, 1001)
     alpha = np.cos((t + 0.008) / 1.008 * np.pi / 2) ** 2

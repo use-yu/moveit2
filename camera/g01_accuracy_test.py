@@ -79,8 +79,8 @@ from box import (
 
 WORLD_FRAME = "world"
 TABLE_ID = "g01_accuracy_test_table"
-TABLE_SIZE = (2.0, 0.7, 0.01)
-TARGET_HEIGHT_M = 0.003
+TABLE_SIZE = (0.7, 2.0, 0.01)
+TARGET_HEIGHT_M = 0.015
 JOINT_TOLERANCE = 0.0001  # 旋转关节 rad，升降关节 m
 PLAN_TIME = 10.0
 MOTION_SCALE = 0.10

@@ -510,14 +510,14 @@
   <joint name="${prefix}acc_to_${link_prefix}6" type="fixed">
     <parent link="${prefix}JZ" />
     <child link="${prefix}acc" />
-    <origin xyz="${-0.109 if prefix == 'r_' else -0.106}  ${-0.066 if prefix == 'r_' else 0.066} 0.1265" rpy="3.1416 0 1.5708" />
+    <origin xyz="${0.133 if prefix == 'r_' else 0.133} ${0.078 if prefix == 'r_' else -0.078} ${0.05 if prefix == 'r_' else 0.05}" rpy="0.0 0.0 3.1416" />
   </joint>
 
   <link name="${prefix}tag" />
   <joint name="${prefix}tag_to_${link_prefix}6" type="fixed">
     <parent link="${prefix}JZ" />
     <child link="${prefix}tag" />
-    <origin xyz="${-0.109 if prefix == 'r_' else -0.106}  ${-0.066 if prefix == 'r_' else 0.066} 0.1265" rpy="0 0 1.5708" />
+    <origin xyz="${0.133 if prefix == 'r_' else 0.133} ${0.078 if prefix == 'r_' else -0.078} ${0.05 if prefix == 'r_' else 0.05}" rpy="0.0 -1.5708 3.1416" />
   </joint>
 
   <!-- <link name="${prefix}ban">
