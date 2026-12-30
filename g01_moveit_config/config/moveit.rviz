@@ -14,7 +14,7 @@ Panels:
         - /MarkerArray1
         - /MarkerArray1/Topic1
       Splitter Ratio: 0.5
-    Tree Height: 312
+    Tree Height: 573
   - Class: rviz_common/Help
     Name: Help
   - Class: rviz_common/Views
@@ -634,8 +634,6 @@ Visualization Manager:
           Value: false
         YB:
           Value: false
-        aruco_1:
-          Value: true
         base_footprint:
           Value: false
         base_x_link:
@@ -647,15 +645,13 @@ Visualization Manager:
         l_JZ:
           Value: true
         l_acc:
-          Value: true
+          Value: false
         l_base_link:
           Value: false
         l_box:
           Value: false
-        l_box_grasp:
-          Value: true
         l_tag:
-          Value: true
+          Value: false
         l_tool:
           Value: false
         moveit_base_link:
@@ -667,8 +663,6 @@ Visualization Manager:
         r_base_link:
           Value: false
         r_box:
-          Value: true
-        r_box_grasp:
           Value: true
         r_tag:
           Value: false
@@ -723,12 +717,6 @@ Visualization Manager:
                                       {}
                                   r_tool:
                                     {}
-                aruco_1:
-                  {}
-                l_box_grasp:
-                  {}
-                r_box_grasp:
-                  {}
       Update Interval: 0
       Value: true
     - Class: rviz_default_plugins/Marker
@@ -774,30 +762,30 @@ Visualization Manager:
   Views:
     Current:
       Class: rviz_default_plugins/Orbit
-      Distance: 4.34259033203125
+      Distance: 2.016716718673706
       Enable Stereo Rendering:
         Stereo Eye Separation: 0.05999999865889549
         Stereo Focal Distance: 1
         Swap Stereo Eyes: false
         Value: false
       Focal Point:
-        X: 0.46450355648994446
-        Y: -0.4075703024864197
-        Z: 0.9551064372062683
+        X: 0.49865904450416565
+        Y: -0.0774373933672905
+        Z: 1.1533983945846558
       Focal Shape Fixed Size: false
       Focal Shape Size: 0.05000000074505806
       Invert Z Axis: false
       Name: Current View
       Near Clip Distance: 0.009999999776482582
-      Pitch: 0.07979600131511688
+      Pitch: 0.009796000085771084
       Target Frame: world
       Value: Orbit (rviz_default_plugins)
-      Yaw: 4.717308044433594
+      Yaw: 0.06412234157323837
     Saved: ~
 Window Geometry:
   Displays:
     collapsed: false
-  Height: 947
+  Height: 2032
   Help:
     collapsed: false
   Hide Left Dock: false
@@ -806,9 +794,9 @@ Window Geometry:
     collapsed: false
   MotionPlanning - Trajectory Slider:
     collapsed: false
-  QMainWindow State: 000000ff00000000fd0000000100000000000002b40000035dfc0200000005fb00000044004d006f00740069006f006e0050006c0061006e006e0069006e00670020002d0020005400720061006a006500630074006f0072007900200053006c00690064006500720000000000ffffffff0000003f00fffffffb000000100044006900730070006c006100790073010000003b00000173000000c700fffffffb0000001c004d006f00740069006f006e0050006c0061006e006e0069006e006701000001b4000001e40000016900fffffffb0000000800480065006c0070000000029a0000006e0000006e00fffffffb0000000a00560069006500770073000000043c00000109000000a000ffffff000002b10000035d00000004000000040000000800000008fc0000000100000002000000010000000a0054006f006f006c00730100000000ffffffff0000000000000000
+  QMainWindow State: 000000ff00000000fd00000001000000000000036a0000075efc0200000005fb00000044004d006f00740069006f006e0050006c0061006e006e0069006e00670020002d0020005400720061006a006500630074006f0072007900200053006c00690064006500720000000000ffffffff0000007000fffffffb000000100044006900730070006c0061007900730100000069000002a10000017800fffffffb0000001c004d006f00740069006f006e0050006c0061006e006e0069006e00670100000316000004b10000028e00fffffffb0000000800480065006c0070000000029a0000006e000000cf00fffffffb0000000a00560069006500770073000000043c000001090000012300ffffff00000bfe0000075e00000004000000040000000800000008fc0000000100000002000000010000000a0054006f006f006c00730100000000ffffffff0000000000000000
   Views:
     collapsed: false
-  Width: 1387
-  X: 161
-  Y: 93
+  Width: 3956
+  X: 140
+  Y: 54

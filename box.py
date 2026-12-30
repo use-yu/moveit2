@@ -48,6 +48,7 @@
 
 胸板节点启动命令：
   ros2 run pkg_driver_control_v2 chest_board_node
+  ros2 run pkg_driver_control_v2 servo_motor_claw_node
 不行
 标签 0 AprilTag 原始位姿（相机光学坐标系）XYZ (m) [0.040267, -0.116207, 0.437674]，旋转向量 (rad) [0.666588, 0.635021, -1.475643]，板面倾角 47.71°，重投影 RMSE 0.207 px
 可以：
