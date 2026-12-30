@@ -182,7 +182,7 @@ GRASP_OFFSETS = {
 }
 
 # 输入 2、4、6、14、28 后退终点：两 TCP 中点位于基坐标系 (RETREAT_X_M, 0, 较低的抬升后高度)。
-RETREAT_X_M = 0.276
+RETREAT_X_M = 0.277
 # 各列分别是 TCP 的 +X、+Y、+Z 在 moveit_base_link 下的方向。
 LEVEL_ROTATION = Rotation.from_matrix([[0, 0, 1], [0, -1, 0], [1, 0, 0]])
 
