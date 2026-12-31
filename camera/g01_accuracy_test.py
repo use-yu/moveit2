@@ -228,7 +228,7 @@ class AccuracyTest(Node):
         self.arm, mode = self.group.split("_")
         prefix = self.arm[0]
         self.arm_base = f"{prefix}_base_link"
-        self.acc = f"{prefix}_tag"
+        self.acc = f"{prefix}_acc"
         self.group_joints = {name for name in ARM_JOINTS if name.startswith(prefix + "_")}
         if mode == "body":
             self.group_joints.update(TORSO_JOINTS)

@@ -290,7 +290,7 @@
     xyz="0 0.418 -0.0592"
     rpy="3.1416 0 0"
     jz_mesh="Empty_Link-R-JZ.STL"
-    jz_rpy="0 0.0 2.3562"
+    jz_rpy="0 0.0 -2.3562"
     dh_id="'1078'" />
 
 </robot>
